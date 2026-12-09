@@ -61,3 +61,57 @@ Missing or malformed fields report `invalid_sample`. Errors continue to use the
 `acceptance.py` exercises the full scenario (retain 2, edges `[10, 20, 23]`,
 131072 archived values); `memory_check.py` runs the same workload against a
 separate client process and asserts the service's heap grows by at most 512 KiB.
+
+## Persistent mode (`--state-dir`)
+
+Passing `--state-dir DIR` turns on durable delivery. The first open of an
+empty directory creates the state files there; every later open ignores the
+startup `--edges`/`--retain` arguments and uses the committed layout, version
+and `retain` instead. An exclusive file lock guarantees that only one service
+process serves a given directory at a time. Persistent mode accepts signed
+128-bit integer samples and edges, and caps `retain` at 1024. Without
+`--state-dir` the service stays purely in memory with no disk footprint.
+
+Each successful first-time `sample` (plain or numbered) is appended and
+fsynced before its receipt is sent, and gets an `id` starting at 1. The plain
+`sample` receipt still contains only the layout `version`, as before; resends,
+sequence conflicts and stale layout versions keep their original precedence,
+ahead of the capacity check.
+
+Two fixed consumers, `archive` and `audit`, independently receive every
+first-time sample in id order:
+
+* `claim` takes `consumer` and `limit` (1–64). It returns `items`
+  (`{"id", "value"}` pairs in ascending id order) starting just past that
+  consumer's confirmed position, plus the last included id as `end`. With
+  nothing new, `items` is empty and `end` is the confirmed position (0 at
+  first use). A non-empty batch stays fixed until acknowledged: reconnecting,
+  changing `limit` or restarting the service returns the same items.
+* `ack` takes `consumer` and `end`. Only the `end` of the consumer's current
+  non-empty batch, or the `end` of its latest successful acknowledgement, is
+  accepted; the answer is `{"ack": end}`. Re-sending an old acknowledgement
+  never changes the current batch. Any other legal integer reports
+  `bad_ack`; unknown consumers and missing or malformed parameters report
+  `invalid_delivery`. Errors never move progress.
+
+At most 128 first-time samples may be unconfirmed by both consumers at once.
+Once the window is full, further first samples fail with `delivery_full`
+without touching the histogram, the id counter or a producer's sequence;
+replays still succeed. The common prefix confirmed by both consumers is
+reclaimed, freeing capacity immediately. Reclaimed values remain part of
+every `snapshot` and can still be replayed by the archive into
+`repair_feed` for exact rebucketing.
+
+After `SIGKILL`, reopening the same directory preserves every acknowledged
+sample, layout change, claim and acknowledgement; an operation whose receipt
+never went out may be present or absent, but never half-applied. In-flight
+repairs are abandoned on restart, while already published repairs remain in
+force. The sum of the lengths of all regular files in the state directory
+(logs and temporary files included) stays below 256 KiB at all times,
+including across acknowledgements, `delivery_full` refusals and restarts; the
+write-ahead log is compacted into snapshots under that budget.
+
+`acceptance_persistent.py` drives the full durable scenario over real TCP
+connections with SIGKILL restarts, including the 128-slot backpressure flow,
+stable batches, archive-based exact rebucketing and a 24576-sample churn loop
+with per-batch value, id, bucket-count and directory-size cross-checks.
