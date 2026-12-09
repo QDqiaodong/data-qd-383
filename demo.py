@@ -9,8 +9,8 @@ from histogram import Histogram, Server
 
 
 @contextmanager
-def running(retain=2):
-    with Server(("127.0.0.1", 0), Histogram([10, 20], retain)) as server:
+def running(retain=2, edges=(10, 20)):
+    with Server(("127.0.0.1", 0), Histogram(list(edges), retain)) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
         try:

@@ -13,3 +13,51 @@ python3 -B histogram.py --port 7700 --retain 1024 --edges 10 20
 ```
 
 The demo starts with counts `[1, 2, 1]`, rejects a split at 5, installs `[20, 22]`, and reports `[3, 1, 1]` after one further sample over the same connection.
+
+## Archive-backed repair
+
+When the sampler has archived every raw value that left the exact retention window,
+an operator can rebucket it with a layout that used to split a retired bucket. The
+service stores only a fixed-size digest of those values, not the values themselves:
+
+* `repair_begin` takes the intended `edges` and `expected_version`; it returns a
+  process-unique positive `repair` id and `cutoff`, the number of the last sample
+  that has left the exact window (0 if none). Only one repair may be active
+  (`repair_busy` otherwise). The old layout keeps serving until the repair succeeds.
+* `repair_feed` takes `repair`, `start` and 1–64 `values`, submitting the archive
+  in ascending sample-number order. It returns the next expected `next` number;
+  gaps or out-of-range submissions report `offset` without advancing progress.
+* `repair_finish` reports `incomplete` until positions 1..`cutoff` are all supplied.
+  A completed replay whose values or order differ from what the service received
+  reports `history_mismatch`, ends the repair and leaves the layout unchanged — even
+  when the old bucket counts would have matched. Malformed replay fields report
+  `invalid_replay`.
+* `repair_cancel` returns `{"cancelled": true}`. After a cancellation, failed finish,
+  a successful `replace`, or a budget overrun, the id reports `stale_repair`.
+
+A successful finish increments the layout version once and returns the same object
+as `snapshot`, covering every sample received up to that point; `retain` still keeps
+the newest samples exact. A repair accepts its first 4096 new samples; the 4097th is
+still ingested normally but invalidates it.
+
+## Producer-aware sampling
+
+A sampler can bind a sample to the layout it measured with by sending `sample` with
+`producer` (1–32), `seq` (a positive integer that increments per producer) and
+`expected_version` (a positive integer). Only the most recent successful request per
+producer is remembered:
+
+* Re-sending that request with identical parameters returns the original
+  `{"version": …}` without adding a sample or consuming repair budget, even after
+  the layout has changed.
+* The same `seq` with a different value or version reports `sample_conflict`; a
+  skipped or older `seq` reports `sample_order`.
+* The next number is accepted only when the version still matches, otherwise it
+  reports the usual `stale layout version` and does not consume the number.
+
+Missing or malformed fields report `invalid_sample`. Errors continue to use the
+`error` field, and the 4096-byte newline-delimited JSON framing is unchanged.
+
+`acceptance.py` exercises the full scenario (retain 2, edges `[10, 20, 23]`,
+131072 archived values); `memory_check.py` runs the same workload against a
+separate client process and asserts the service's heap grows by at most 512 KiB.
