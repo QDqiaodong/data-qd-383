@@ -13,9 +13,11 @@ import fcntl
 import hashlib
 import json
 import os
+import shutil
 import socketserver
 import sys
 import threading
+import time
 from collections import deque
 
 MAX_REPAIR_SAMPLES = 4096
@@ -37,6 +39,17 @@ SNAPSHOT_BUDGET = 96 * 1024
 WAL_NAME = "wal.log"
 TMP_NAME = "wal.tmp"
 LOCK_NAME = "lock"
+# A disk swap materialises a standalone copy of the state directory on the
+# other disk together with a small manifest describing the preparation.
+PREVIEW_NAME = "preview"
+MANIFEST_NAME = "move.json"
+ANCHOR_NAME = "anchor.json"
+
+# Fault-injection gates for the acceptance scenario: when the named file
+# exists, the corresponding phase waits without holding the state lock, so
+# the original connection keeps serving while the new disk is "paused".
+STAGE_GATE_ENV = "HISTOGRAM_STAGE_GATE"
+COMMIT_GATE_ENV = "HISTOGRAM_COMMIT_GATE"
 
 
 def validate_edges(edges):
@@ -339,6 +352,11 @@ class StateLockedError(Exception):
     """Raised when another service already holds the state directory."""
 
 
+# Distinguishes "use the current value" from an explicit None ("clear it") in
+# snapshot record construction.
+_UNSET = object()
+
+
 def require_int128(value):
     if not INT128_MIN <= value <= INT128_MAX:
         raise ValueError("value must be a signed 128-bit integer")
@@ -357,6 +375,13 @@ def fsync_directory(path):
         os.close(descriptor)
 
 
+def _is_within(outer, inner):
+    """True when ``inner`` is the same path as or nested inside ``outer``."""
+    outer_real = os.path.realpath(outer)
+    inner_real = os.path.realpath(inner)
+    return inner_real == outer_real or inner_real.startswith(outer_real + os.sep)
+
+
 class PersistentEngine:
     """Durable histogram plus the archive/audit delivery machinery.
 
@@ -366,13 +391,17 @@ class PersistentEngine:
     all.
     """
 
-    def __init__(self, directory, edges, retain):
+    def __init__(self, directory, edges, retain, anchor_path=None):
         if type(retain) is not int or not 0 <= retain <= MAX_RETAIN:
             raise ValueError("retain must be an integer between 0 and 1024")
         bootstrap_edges = validate_edges(edges)
         require_edges_int128(bootstrap_edges)
 
-        self.directory = os.path.abspath(directory)
+        self.anchor_path = os.path.abspath(anchor_path) if anchor_path else None
+        # An anchor already committed wins over the startup --state-dir, even
+        # when the original directory no longer exists.
+        selected = self._select_directory(directory)
+        self.directory = os.path.abspath(selected)
         os.makedirs(self.directory, exist_ok=True)
         self.lock_path = os.path.join(self.directory, LOCK_NAME)
         self.wal_path = os.path.join(self.directory, WAL_NAME)
@@ -385,7 +414,19 @@ class PersistentEngine:
             raise StateLockedError(self.directory) from error
 
         self.lock = threading.RLock()
+        # Serialises whole disk_commit calls, including the unlocked pause, so
+        # two handovers can never interleave; sample traffic never takes it.
+        self.commit_lock = threading.Lock()
         self.wal_size = 0
+        # Disk-swap bookkeeping: ``stage`` is the live preparation (or None),
+        # ``stage_targets`` reserves targets of preparations whose files are
+        # still being written without the engine lock, ``next_move`` allocates
+        # restart-proof positive ids, ``last_commit`` remembers the latest
+        # finished handover for idempotent resends.
+        self.stage = None
+        self.stage_targets = set()
+        self.next_move = 1
+        self.last_commit = None
         try:
             names = set(os.listdir(self.directory))
             names.discard(LOCK_NAME)
@@ -412,10 +453,52 @@ class PersistentEngine:
             os.close(self.lock_fd)
             raise
 
+    # -- anchor (off-disk pointer selecting the active directory) -----
+
+    def _select_directory(self, startup_directory):
+        if self.anchor_path is None:
+            return startup_directory
+        if not os.path.exists(self.anchor_path):
+            # The anchor lives outside both state disks, so its own parent
+            # must exist before the first preparation can ever be committed.
+            if not os.path.isdir(os.path.dirname(self.anchor_path) or "."):
+                raise ValueError("state anchor parent directory does not exist")
+            return startup_directory
+        with open(self.anchor_path, "rb") as stream:
+            data = json.loads(stream.read().decode("utf-8"))
+        if (not isinstance(data, dict) or type(data.get("format")) is not int
+                or type(data.get("state_dir")) is not str):
+            raise ValueError("state anchor is corrupt")
+        target = os.path.abspath(data["state_dir"])
+        if not os.path.isdir(target):
+            raise ValueError("state anchor points at a missing state directory")
+        return target
+
+    def _write_anchor(self, directory=None):
+        data = self._encode({
+            "format": 1,
+            "state_dir": self.directory if directory is None else directory,
+        })
+        temporary = self.anchor_path + ".tmp"
+        with open(temporary, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, self.anchor_path)
+        fsync_directory(os.path.dirname(self.anchor_path) or ".")
+
     def close(self):
         with self.lock:
             fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
             os.close(self.lock_fd)
+
+    def _wait_gate(self, env_name):
+        gate = os.environ.get(env_name)
+        if gate and os.path.exists(gate):
+            # The engine lock is never held while waiting: the old disk keeps
+            # accepting samples, claims and acknowledgements.
+            while os.path.exists(gate):
+                time.sleep(0.02)
 
     # -- startup and durable log --------------------------------------
 
@@ -504,7 +587,11 @@ class PersistentEngine:
 
     # -- snapshots and record replay ----------------------------------
 
-    def _snapshot_record(self):
+    def _snapshot_record(self, stage=_UNSET, last_commit=_UNSET):
+        # An explicit None clears the field (e.g. a handover snapshot must not
+        # carry the finished preparation); the sentinel keeps the live value.
+        stage_record = self.stage if stage is _UNSET else stage
+        commit_record = self.last_commit if last_commit is _UNSET else last_commit
         return {
             "t": "snap",
             "format": 1,
@@ -519,6 +606,9 @@ class PersistentEngine:
                 }
                 for name, state in self.consumers.items()
             },
+            "next_move": self.next_move,
+            "stage": stage_record,
+            "last_commit": commit_record,
         }
 
     def _restore_snapshot(self, record):
@@ -536,6 +626,10 @@ class PersistentEngine:
                 "last_ack": state["last_ack"],
                 "batch": (batch[0], batch[1]) if batch is not None else None,
             }
+        # Directories written before disk swap existed simply have no moves.
+        self.next_move = record.get("next_move", 1)
+        self.stage = record.get("stage")
+        self.last_commit = record.get("last_commit")
 
     def _commit(self, record):
         kind = record["t"]
@@ -562,6 +656,13 @@ class PersistentEngine:
         elif kind == "repair_id":
             self.histogram.next_repair = max(
                 self.histogram.next_repair, record["id"] + 1)
+        elif kind == "move_stage":
+            self.next_move = max(self.next_move, record["move"] + 1)
+            self.stage = record["stage"]
+        elif kind == "move_drop":
+            self.next_move = max(self.next_move, record["move"] + 1)
+            if self.stage is not None and self.stage["move"] == record["move"]:
+                self.stage = None
         else:
             raise ValueError("corrupt state directory")
 
@@ -573,8 +674,14 @@ class PersistentEngine:
     # -- request handling ---------------------------------------------
 
     def apply(self, request):
+        operation = request.get("op")
+        # Disk swaps manage their own locking because their pause points must
+        # not stop the ordinary traffic on the original connection.
+        if operation == "disk_stage":
+            return self._disk_stage(request)
+        if operation == "disk_commit":
+            return self._disk_commit(request)
         with self.lock:
-            operation = request.get("op")
             if operation == "sample":
                 return self._sample(request)
             if operation == "claim":
@@ -697,6 +804,303 @@ class PersistentEngine:
         self._commit(record)
         return self.histogram.snapshot()
 
+    # -- online disk swap ---------------------------------------------
+
+    @staticmethod
+    def _regular_file_bytes(path):
+        total = 0
+        for root, _dirs, names in os.walk(path):
+            for name in names:
+                full = os.path.join(root, name)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    total += os.stat(full).st_size
+        return total
+
+    def _validate_target(self, target):
+        if type(target) is not str or not target:
+            raise ValueError("move_bad_target")
+        if os.path.islink(target) or not os.path.isabs(target):
+            raise ValueError("move_bad_target")
+        if os.path.realpath(target) == os.path.realpath(self.directory):
+            raise ValueError("move_bad_target")
+        if not os.path.isdir(target):
+            raise ValueError("move_bad_target")
+        with os.scandir(target) as entries:
+            if any(entries):
+                raise ValueError("move_bad_target")
+        if _is_within(target, self.directory):
+            raise ValueError("move_bad_target")
+
+    def _disk_stage(self, request):
+        target = request.get("target")
+        with self.lock:
+            if self.stage is not None:
+                raise ValueError("move_busy")
+            self._validate_target(target)
+            reserved = os.path.abspath(target)
+            if reserved in self.stage_targets:
+                raise ValueError("move_busy")
+            self.stage_targets.add(reserved)
+            move = self.next_move
+            self.next_move += 1
+            preview_dir = os.path.join(target, PREVIEW_NAME)
+            manifest_path = os.path.join(target, MANIFEST_NAME)
+            # A consistent point in the old WAL: layout, producer receipts and
+            # both consumers' delivery progress as of this single snapshot.
+            end = self.next_id - 1
+            snapshot_data = self._encode(self._snapshot_record(stage=None))
+            manifest = {
+                "format": 1,
+                "move": move,
+                "end": end,
+                "source": self.directory,
+                "preview": PREVIEW_NAME,
+                "wal_bytes": len(snapshot_data),
+                "wal_sha256": hashlib.sha256(snapshot_data).hexdigest(),
+            }
+        try:
+            # The preview is a standalone state directory: bootstrap lock plus
+            # a self-contained wal.log that any --state-dir open can replay.
+            os.mkdir(preview_dir)
+            lock_file = os.path.join(preview_dir, LOCK_NAME)
+            fd = os.open(lock_file, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+            os.close(fd)
+            self._budget_check(len(snapshot_data), 0)
+            preview_wal = os.path.join(preview_dir, WAL_NAME)
+            with open(preview_wal, "wb") as stream:
+                stream.write(snapshot_data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            fsync_directory(preview_dir)
+            # Pause point for the operator scenario: old-disk traffic is not
+            # blocked because the engine lock was released above.
+            self._wait_gate(STAGE_GATE_ENV)
+            if self._regular_file_bytes(target) > STATE_BUDGET:
+                raise RuntimeError("target disk budget exceeded")
+            manifest_data = self._encode(manifest)
+            with open(manifest_path, "wb") as stream:
+                stream.write(manifest_data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            fsync_directory(target)
+        except BaseException:
+            shutil.rmtree(preview_dir, ignore_errors=True)
+            if os.path.exists(manifest_path):
+                os.unlink(manifest_path)
+            with self.lock:
+                self.stage_targets.discard(reserved)
+            raise
+
+        with self.lock:
+            # Another preparation could not have started: only one target
+            # reservation exists at a time, but re-check after the file work.
+            if self.stage is not None:
+                shutil.rmtree(preview_dir, ignore_errors=True)
+                if os.path.exists(manifest_path):
+                    os.unlink(manifest_path)
+                self.stage_targets.discard(reserved)
+                raise ValueError("move_busy")
+            stage = {
+                "move": move,
+                "target": reserved,
+                "preview": preview_dir,
+                "manifest": manifest_path,
+                "end": end,
+                "wal_sha256": manifest["wal_sha256"],
+                "wal_bytes": manifest["wal_bytes"],
+            }
+            record = {"t": "move_stage", "move": move, "stage": stage}
+            self._append(record)
+            self._commit(record)
+            self.stage_targets.discard(reserved)
+        return {"move": move, "preview": preview_dir, "end": end}
+
+    def _load_manifest(self, stage):
+        try:
+            with open(stage["manifest"], "rb") as stream:
+                manifest = json.loads(stream.read().decode("utf-8"))
+        except (OSError, ValueError):
+            raise ValueError("move_damaged")
+        if (not isinstance(manifest, dict) or manifest.get("move") != stage["move"]
+                or manifest.get("preview") != PREVIEW_NAME
+                or manifest.get("end") != stage["end"]
+                or manifest.get("wal_sha256") != stage["wal_sha256"]
+                or manifest.get("wal_bytes") != stage["wal_bytes"]):
+            raise ValueError("move_damaged")
+        return manifest
+
+    def _verify_preview(self, stage):
+        """Confirm the prepared copy still matches the preparation receipt."""
+        preview_wal = os.path.join(stage["preview"], WAL_NAME)
+        preview_lock = os.path.join(stage["preview"], LOCK_NAME)
+        entries = set(os.listdir(stage["preview"])) if os.path.isdir(
+            stage["preview"]) else set()
+        if entries != {WAL_NAME, LOCK_NAME} or not os.path.isfile(preview_lock):
+            raise ValueError("move_damaged")
+        self._load_manifest(stage)
+        try:
+            with open(preview_wal, "rb") as stream:
+                data = stream.read()
+        except OSError:
+            raise ValueError("move_damaged")
+        if (len(data) != stage["wal_bytes"]
+                or hashlib.sha256(data).hexdigest() != stage["wal_sha256"]):
+            raise ValueError("move_damaged")
+        # The frozen snapshot itself must still parse as a valid state dir.
+        record = json.loads(data.decode("utf-8").strip())
+        if record.get("t") != "snap" or record.get("format") != 1:
+            raise ValueError("move_damaged")
+
+    def _drop_stage(self, stage):
+        record = {"t": "move_drop", "move": stage["move"]}
+        self._append(record)
+        self._commit(record)
+        shutil.rmtree(stage["preview"], ignore_errors=True)
+        if os.path.exists(stage["manifest"]):
+            os.unlink(stage["manifest"])
+
+    def _handoff_record_on_disk(self, stage):
+        """Return a complete handoff snapshot left by an interrupted commit.
+
+        A SIGKILL after the new wal.log was replaced but before the anchor was
+        rewritten leaves a fully usable new disk; a retry must finish that
+        switch instead of condemning it as damaged.
+        """
+        preview_wal = os.path.join(stage["preview"], WAL_NAME)
+        if not os.path.isfile(preview_wal):
+            return None
+        try:
+            with open(preview_wal, "rb") as stream:
+                data = stream.read()
+            record = json.loads(data.decode("utf-8").strip())
+        except (OSError, ValueError):
+            return None
+        commit = record.get("last_commit") if isinstance(record, dict) else None
+        if (record.get("t") == "snap" and record.get("format") == 1
+                and isinstance(commit, dict) and commit.get("move") == stage["move"]
+                and type(commit.get("end")) is int):
+            return record, data, commit
+        return None
+
+    def _finish_switch(self, stage, handoff_data, commit, new_lock_fd):
+        # The anchor rename is the single switch.  Before it lands a reopen
+        # chooses the old directory; after it, every reopen chooses the new
+        # one, whose wal.log already contains every acknowledged operation.
+        # It is written before any in-memory path changes, so a failure leaves
+        # the engine serving the old disk and the commit cleanly retryable.
+        old_lock_fd = self.lock_fd
+        if self.anchor_path is not None:
+            try:
+                self._write_anchor(stage["preview"])
+            except BaseException:
+                # The switch never happened: release the new lock and leave
+                # the engine fully on the old disk so the commit can be retried.
+                fcntl.flock(new_lock_fd, fcntl.LOCK_UN)
+                os.close(new_lock_fd)
+                raise
+        self.directory = stage["preview"]
+        self.lock_path = os.path.join(stage["preview"], LOCK_NAME)
+        self.wal_path = os.path.join(stage["preview"], WAL_NAME)
+        self.tmp_path = os.path.join(stage["preview"], TMP_NAME)
+        self.lock_fd = new_lock_fd
+        self.wal_size = len(handoff_data)
+        fcntl.flock(old_lock_fd, fcntl.LOCK_UN)
+        os.close(old_lock_fd)
+
+        self.stage = None
+        self.last_commit = {"move": commit["move"], "end": commit["end"]}
+        # A successful handover invalidates in-flight repairs; published
+        # layout changes are already part of the handoff snapshot.
+        self.histogram.repair = None
+        try:
+            if os.path.exists(stage["manifest"]):
+                os.unlink(stage["manifest"])
+        except OSError:
+            pass
+        return {"move": commit["move"], "end": commit["end"]}
+
+    def _disk_commit(self, request):
+        move = request.get("move")
+        if type(move) is not int:
+            raise ValueError("move_stale")
+        # Holds across the unlocked pause so handovers cannot interleave, but
+        # never blocks ordinary sample/claim/ack traffic (which take self.lock
+        # only).
+        with self.commit_lock:
+            with self.lock:
+                if self.last_commit is not None and move == self.last_commit["move"]:
+                    # Idempotent resend of the most recent finished handover.
+                    return {"move": move, "end": self.last_commit["end"]}
+                if self.stage is None or move != self.stage["move"]:
+                    raise ValueError("move_stale")
+                stage = self.stage
+
+                # A previous attempt may already have written the complete
+                # handoff snapshot before being killed; only the anchor switch
+                # remains, so the pause no longer applies.
+                resumed = self._handoff_record_on_disk(stage)
+                if resumed is not None:
+                    _record, handoff, commit = resumed
+                    new_lock_fd = self._acquire_new_lock(stage)
+                    if new_lock_fd is None:
+                        raise ValueError("move_damaged")
+                    return self._finish_switch(stage, handoff, commit, new_lock_fd)
+
+                try:
+                    self._verify_preview(stage)
+                except ValueError:
+                    # A damaged preparation ends it; the old disk keeps serving.
+                    self._drop_stage(stage)
+                    raise
+
+            # Pre-handoff pause, deliberately outside the engine lock: the old
+            # disk keeps accepting every normal request while the new disk is
+            # stalled. Nothing on the new disk has changed yet.
+            self._wait_gate(COMMIT_GATE_ENV)
+
+            with self.lock:
+                # State may have advanced during the pause; the handoff
+                # snapshot is taken at the latest consistent point, so nothing
+                # acknowledged in the meantime is lost.
+                if self.stage is None or move != self.stage["move"]:
+                    raise ValueError("move_stale")
+                end = self.next_id - 1
+                handoff = self._encode(
+                    self._snapshot_record(
+                        stage=None, last_commit={"move": move, "end": end}))
+                if len(handoff) > SNAPSHOT_BUDGET:
+                    raise RuntimeError("target disk budget exceeded")
+                new_tmp = os.path.join(stage["preview"], TMP_NAME)
+                new_wal = os.path.join(stage["preview"], WAL_NAME)
+                try:
+                    with open(new_tmp, "wb") as stream:
+                        stream.write(handoff)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    os.replace(new_tmp, new_wal)
+                    fsync_directory(stage["preview"])
+                    if self._regular_file_bytes(stage["target"]) > STATE_BUDGET:
+                        raise RuntimeError("target disk budget exceeded")
+                except BaseException:
+                    if os.path.exists(new_tmp):
+                        os.unlink(new_tmp)
+                    raise
+                new_lock_fd = self._acquire_new_lock(stage)
+                if new_lock_fd is None:
+                    raise ValueError("move_damaged")
+                return self._finish_switch(
+                    stage, handoff, {"move": move, "end": end}, new_lock_fd)
+
+    def _acquire_new_lock(self, stage):
+        try:
+            descriptor = os.open(
+                os.path.join(stage["preview"], LOCK_NAME),
+                os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        return descriptor
+
 
 class Connection(socketserver.StreamRequestHandler):
     def handle(self):
@@ -736,13 +1140,16 @@ def main():
     parser.add_argument("--retain", type=int, default=1024)
     parser.add_argument("--edges", type=int, nargs="*", default=[10, 20])
     parser.add_argument("--state-dir", default=None)
+    parser.add_argument("--state-anchor", default=None,
+                        help="off-disk pointer selecting the active state directory")
     arguments = parser.parse_args()
 
     engine = None
     if arguments.state_dir:
         try:
             engine = PersistentEngine(
-                arguments.state_dir, arguments.edges, arguments.retain)
+                arguments.state_dir, arguments.edges, arguments.retain,
+                anchor_path=arguments.state_anchor)
         except StateLockedError:
             print("histogram: state directory is already in use", file=sys.stderr)
             raise SystemExit(1)
@@ -751,6 +1158,8 @@ def main():
             raise SystemExit(1)
         histogram = engine.histogram
     else:
+        if arguments.state_anchor:
+            parser.error("--state-anchor requires --state-dir")
         histogram = Histogram(arguments.edges, arguments.retain)
 
     with Server(("127.0.0.1", arguments.port), histogram, engine) as server:

@@ -1,6 +1,8 @@
 """Unit tests for the durable (``--state-dir``) histogram service."""
 
+import json
 import os
+import shutil
 import tempfile
 import unittest
 
@@ -431,6 +433,295 @@ class DurabilityTests(PersistentCase):
         # ...but all values are still counted exactly in the snapshot
         # (a value equal to an edge goes into the bucket on its right).
         self.assertEqual(call(reopened, "snapshot")["counts"], [2, 3])
+        reopened.close()
+
+
+class DiskSwapTests(PersistentCase):
+    def setUp(self):
+        super().setUp()
+        # Two "disks" plus an anchor file living outside both of them.
+        self.target = os.path.join(self.root, "target")
+        os.makedirs(self.target)
+        self.anchor = os.path.join(self.root, "anchor.json")
+
+    def engine(self, edges=(10, 20), retain=4, anchor=True):
+        return PersistentEngine(
+            self.dir, list(edges), retain,
+            anchor_path=self.anchor if anchor else None)
+
+    def reopen(self, edges=(999,), retain=999, anchor=True):
+        return PersistentEngine(
+            self.dir, list(edges), retain,
+            anchor_path=self.anchor if anchor else None)
+
+    def stage(self, engine, target=None):
+        answer = call(engine, "disk_stage",
+                      target=self.target if target is None else target)
+        self.assertNotIn("error", answer)
+        return answer
+
+    def test_anchor_ignored_until_first_commit_and_points_at_active_disk(self):
+        engine = self.engine()
+        self.assertFalse(os.path.exists(self.anchor))
+        call(engine, "sample", value=5)
+        staged = self.stage(engine)
+        # Staging alone never moves the anchor.
+        self.assertFalse(os.path.exists(self.anchor))
+        committed = call(engine, "disk_commit", move=staged["move"])
+        self.assertEqual(committed, {"move": staged["move"], "end": 1})
+        with open(self.anchor) as stream:
+            self.assertEqual(json.load(stream)["state_dir"],
+                             staged["preview"])
+        engine.close()
+
+        # The startup directory no longer exists; the anchor redirects.
+        shutil.rmtree(self.dir)
+        reopened = self.reopen()
+        self.assertEqual(reopened.directory, staged["preview"])
+        self.assertEqual(call(reopened, "snapshot")["counts"], [1, 0, 0])
+        reopened.close()
+
+    def test_no_anchor_keeps_legacy_entry_and_swap_still_works(self):
+        engine = self.engine(anchor=False)
+        for value in (5, 25):
+            call(engine, "sample", value=value)
+        staged = self.stage(engine)
+        committed = call(engine, "disk_commit", move=staged["move"])
+        self.assertEqual(committed["end"], 2)
+        self.assertFalse(os.path.exists(self.anchor))
+        # Without an anchor the engine simply runs on the new directory.
+        self.assertEqual(engine.directory, staged["preview"])
+        engine.close()
+        reopened = PersistentEngine(staged["preview"], [1], 1)
+        self.assertEqual(sum(call(reopened, "snapshot")["counts"]), 2)
+        reopened.close()
+
+    def test_preview_is_a_standalone_immutable_point_in_time(self):
+        engine = self.engine()
+        for value in (5, 15, 25):
+            call(engine, "sample", value=value)
+        call(engine, "claim", consumer="archive", limit=2)
+        call(engine, "ack", consumer="archive", end=2)
+        snapshot_at_stage = call(engine, "snapshot")
+        staged = self.stage(engine)
+        self.assertEqual(staged["end"], 3)
+
+        # The preview opens independently and reproduces the exact point.
+        preview = PersistentEngine(staged["preview"], [1], 1)
+        self.assertEqual(call(preview, "snapshot"), snapshot_at_stage)
+        held = call(preview, "claim", consumer="audit", limit=64)
+        self.assertEqual([item["id"] for item in held["items"]], [1, 2, 3])
+        preview.close()
+
+        # The copy can be moved to an arbitrary empty directory and opened
+        # with plain --state-dir semantics.
+        copy = os.path.join(self.root, "copy")
+        os.makedirs(copy)
+        shutil.copytree(staged["preview"], copy, dirs_exist_ok=True)
+        copied = PersistentEngine(copy, [1], 1)
+        self.assertEqual(call(copied, "snapshot"), snapshot_at_stage)
+        copied.close()
+
+        # Traffic after staging is not part of the frozen preview.
+        call(engine, "sample", value=35)
+        preview = PersistentEngine(staged["preview"], [1], 1)
+        self.assertEqual(call(preview, "snapshot"), snapshot_at_stage)
+        preview.close()
+
+    def test_only_one_preparation_at_a_time_and_bad_targets(self):
+        engine = self.engine()
+        call(engine, "sample", value=1)
+
+        # Invalid targets are rejected outright before any preparation exists.
+        missing = os.path.join(self.root, "missing")
+        nonempty = os.path.join(self.root, "nonempty")
+        os.makedirs(nonempty)
+        open(os.path.join(nonempty, "stray"), "w").close()
+        for bad in (missing, nonempty, "relative/path", self.dir):
+            self.assertEqual(
+                error_of(engine, "disk_stage", target=bad), "move_bad_target", bad)
+
+        staged = self.stage(engine)
+        other = os.path.join(self.root, "other")
+        os.makedirs(other)
+        # While one preparation is live every further attempt is move_busy,
+        # even when its target would otherwise be valid.
+        self.assertEqual(error_of(engine, "disk_stage", target=other), "move_busy")
+        self.assertEqual(os.listdir(other), [])
+
+        call(engine, "disk_commit", move=staged["move"])
+        # After the handover a fresh preparation may use another empty target.
+        second_target = os.path.join(self.root, "second")
+        os.makedirs(second_target)
+        second = self.stage(engine, target=second_target)
+        self.assertEqual(second["move"], staged["move"] + 1)
+
+    def test_damaged_preparation_is_refused_and_old_disk_keeps_serving(self):
+        engine = self.engine()
+        for value in range(5):
+            call(engine, "sample", value=value)
+        snapshot_before = call(engine, "snapshot")
+        staged = self.stage(engine)
+
+        with open(os.path.join(staged["preview"], "wal.log"), "ab") as stream:
+            stream.write(b'{"t":"sample","id":99}\n')
+        self.assertEqual(
+            error_of(engine, "disk_commit", move=staged["move"]), "move_damaged")
+        # The preparation is over and its files were removed.
+        self.assertIsNone(engine.stage)
+        self.assertFalse(os.path.exists(staged["preview"]))
+        self.assertEqual(
+            error_of(engine, "disk_commit", move=staged["move"]), "move_stale")
+        # The old disk is untouched and fully usable.
+        self.assertEqual(call(engine, "snapshot"), snapshot_before)
+        self.assertEqual(call(engine, "sample", value=50), {"version": 1})
+
+        engine.close()
+        reopened = self.reopen()
+        self.assertIsNone(reopened.stage)
+        self.assertEqual(sum(call(reopened, "snapshot")["counts"]), 6)
+        # A later preparation gets a fresh, non-reused move id.
+        again = self.stage(reopened)
+        self.assertEqual(again["move"], staged["move"] + 1)
+
+    def test_commit_is_idempotent_and_unknown_ids_are_stale(self):
+        engine = self.engine()
+        for value in range(4):
+            call(engine, "sample", value=value)
+        staged = self.stage(engine)
+        self.assertEqual(
+            error_of(engine, "disk_commit", move=staged["move"] + 9), "move_stale")
+        committed = call(engine, "disk_commit", move=staged["move"])
+        self.assertEqual(committed, {"move": staged["move"], "end": 4})
+        # Resending the finished handover returns the original receipt.
+        self.assertEqual(
+            call(engine, "disk_commit", move=staged["move"]), committed)
+        self.assertEqual(
+            error_of(engine, "disk_commit", move=staged["move"] - 1),
+            "move_stale")
+        for bad in (None, "1", 1.5, {}):
+            self.assertEqual(
+                error_of(engine, "disk_commit", move=bad), "move_stale")
+
+    def test_preparation_survives_restart_and_can_commit_afterwards(self):
+        engine = self.engine()
+        for value in (5, 15, 25):
+            call(engine, "sample", value=value)
+        call(engine, "claim", consumer="audit", limit=2)
+        staged = self.stage(engine)
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(reopened.stage["move"], staged["move"])
+        self.assertTrue(os.path.isdir(staged["preview"]))
+        committed = call(reopened, "disk_commit", move=staged["move"])
+        self.assertEqual(committed["end"], 3)
+        # The unacknowledged audit batch crossed the handover intact.
+        self.assertEqual(
+            call(reopened, "claim", consumer="audit", limit=64)["end"], 2)
+        reopened.close()
+
+    def test_finished_preparation_is_cleared_across_a_reopen(self):
+        engine = self.engine()
+        for value in range(4):
+            call(engine, "sample", value=value)
+        first_target = os.path.join(self.root, "first")
+        os.makedirs(first_target)
+        staged = self.stage(engine, target=first_target)
+        call(engine, "disk_commit", move=staged["move"])
+        self.assertIsNone(engine.stage)
+        self.assertEqual(engine.last_commit,
+                         {"move": staged["move"], "end": 4})
+        engine.close()
+
+        # The handover snapshot must not resurrect the finished preparation.
+        reopened = self.reopen()
+        self.assertIsNone(reopened.stage)
+        self.assertEqual(reopened.last_commit,
+                         {"move": staged["move"], "end": 4})
+        self.assertEqual(
+            call(reopened, "disk_commit", move=staged["move"]),
+            {"move": staged["move"], "end": 4})
+        second_target = os.path.join(self.root, "second_target")
+        os.makedirs(second_target)
+        again = self.stage(reopened, target=second_target)
+        self.assertEqual(again["move"], staged["move"] + 1)
+
+    def test_handoff_carries_non_id_advancing_operations(self):
+        engine = self.engine()
+        for value in (5, 15, 25):
+            call(engine, "sample", value=value)
+        # A merge, claims and acknowledgements all happen without new ids.
+        call(engine, "replace", expected_version=1, edges=[20])
+        call(engine, "claim", consumer="archive", limit=64)
+        call(engine, "ack", consumer="archive", end=3)
+        call(engine, "claim", consumer="audit", limit=1)
+        staged = self.stage(engine)
+        self.assertEqual(staged["end"], 3)
+        call(engine, "disk_commit", move=staged["move"])
+        engine.close()
+
+        reopened = self.reopen()
+        snap = call(reopened, "snapshot")
+        self.assertEqual(snap["version"], 2)
+        self.assertEqual(list(snap["edges"]), [20])
+        self.assertEqual(snap["counts"], [2, 1])
+        # Delivery progress and the held batch both made it across.
+        self.assertEqual(
+            call(reopened, "claim", consumer="archive", limit=64),
+            {"items": [], "end": 3})
+        self.assertEqual(
+            call(reopened, "claim", consumer="audit", limit=64)["end"], 1)
+        reopened.close()
+
+    def test_successful_handover_invalidates_in_flight_repair(self):
+        engine = self.engine(edges=[10, 20], retain=1)
+        for value in (3, 4, 12):
+            call(engine, "sample", value=value)
+        begun = call(engine, "repair_begin", expected_version=1, edges=[5, 20])
+        self.assertNotIn("error", begun)
+        staged = self.stage(engine)
+        call(engine, "disk_commit", move=staged["move"])
+        self.assertIsNone(engine.histogram.repair)
+        self.assertEqual(
+            error_of(engine, "repair_feed", repair=begun["repair"],
+                     start=1, values=[3]),
+            "stale_repair")
+        # Published layout state is still intact after the handover.
+        self.assertEqual(call(engine, "snapshot")["version"], 1)
+
+    def test_both_disks_stay_inside_file_budget(self):
+        engine = self.engine(retain=0)
+        for index in range(MAX_PENDING):
+            call(engine, "sample", value=INT128_MIN + index)
+        staged = self.stage(engine)
+        self.assertLessEqual(engine.directory_bytes(), STATE_BUDGET)
+        self.assertLessEqual(
+            sum(os.stat(os.path.join(root, name)).st_size
+                for root, _dirs, names in os.walk(self.target)
+                for name in names),
+            STATE_BUDGET)
+        call(engine, "disk_commit", move=staged["move"])
+        self.assertLessEqual(engine.directory_bytes(), STATE_BUDGET)
+
+    def test_legacy_snapshot_without_move_fields_still_loads(self):
+        engine = self.engine()
+        call(engine, "sample", value=1)
+        engine.close()
+        # Rewrite the WAL's bootstrap snapshot to the pre-feature shape.
+        wal = os.path.join(self.dir, "wal.log")
+        with open(wal) as stream:
+            record = json.loads(stream.readline())
+        del record["next_move"]
+        del record["stage"]
+        del record["last_commit"]
+        with open(wal, "w") as stream:
+            stream.write(json.dumps(record) + "\n")
+        reopened = self.reopen()
+        self.assertEqual(reopened.next_move, 1)
+        self.assertIsNone(reopened.stage)
+        self.assertIsNone(reopened.last_commit)
+        self.assertEqual(call(reopened, "sample", value=2)["version"], 1)
         reopened.close()
 
 

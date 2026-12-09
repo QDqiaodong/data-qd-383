@@ -115,3 +115,56 @@ write-ahead log is compacted into snapshots under that budget.
 connections with SIGKILL restarts, including the 128-slot backpressure flow,
 stable batches, archive-based exact rebucketing and a 24576-sample churn loop
 with per-batch value, id, bucket-count and directory-size cross-checks.
+
+## Online disk swap (`--state-anchor`)
+
+Persistent mode accepts an optional `--state-anchor FILE`. The first start
+still opens `--state-dir`, which may be an existing state directory, and the
+anchor file is not created until the first successful handover. Every later
+start with the same `FILE` selects the state directory named inside it, even
+when the original `--state-dir` no longer exists. The anchor lives outside
+both state disks. Without `--state-anchor` the original entry point and
+behaviour are unchanged.
+
+Two operations move the live state from one disk to the other without
+dropping a connection:
+
+* `disk_stage` takes `target`, the absolute path of an existing **empty**
+  directory on the other disk. It writes a standalone state directory under
+  `<target>/preview` (a `lock` plus a self-contained `wal.log`) and returns
+  `{move, preview, end}`: a positive `move` id that is never reused across
+  restarts, the absolute `preview` path (which can be copied into any empty
+  directory and opened directly with `--state-dir`), and `end`, the last
+  sample number at one consistent point covering the layout, the producer
+  receipts and both consumers' delivery progress. The prepared content stays
+  fixed until the handover succeeds or that preparation is invalidated. Only
+  one preparation may exist at a time (`move_busy`); an invalid directory
+  reports `move_bad_target`. While the new-disk write is in progress the old
+  disk keeps accepting every sample, claim and acknowledgement it normally
+  could, on the established connections, without waiting for the new disk.
+* `disk_commit` takes `move`. Its precondition is that the prepared preview
+  is complete and byte-identical to the preparation receipt; otherwise it
+  reports `move_damaged`, ends the preparation and continues on the old disk.
+  Success returns `{move, end}` with the sample number at the handover. The
+  new disk inherits every confirmed operation up to that point, including
+  bucket merges, claims and acknowledgements that do not consume a sample
+  number; later successful writes land only on the new disk. A successful
+  handover invalidates any in-flight `repair`. Re-sending the most recently
+  completed `disk_commit` returns its original receipt; any other unknown or
+  invalidated id reports `move_stale`.
+
+A preparation that has returned successfully can still be committed after a
+restart before it has been handed over. If the process is killed during the
+handover, a reopen either continues on the old disk or finishes the switch
+to the complete new disk; every business receipt that was already returned
+remains valid. The anchor rewrite is the single switch: before it lands a
+reopen chooses the old directory, afterwards every reopen chooses the new
+one, and the anchor, the on-disk selection and the commit receipt always
+agree. Each disk independently keeps the 256 KiB regular-file total, and the
+preview and its temporary files count toward that budget.
+
+`acceptance_disk_swap.py` drives the whole lifecycle over real TCP
+connections: a paused preview while the original connections keep serving,
+an independent reopen of a frozen preview copy, a rejected corrupted
+preparation, SIGKILLs on both sides of a handover, and retiring the old disk
+before confirming the surviving connections and a fresh anchor-based reopen.
