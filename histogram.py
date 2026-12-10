@@ -62,6 +62,72 @@ ANCHOR_NAME = "anchor.json"
 STAGE_GATE_ENV = "HISTOGRAM_STAGE_GATE"
 COMMIT_GATE_ENV = "HISTOGRAM_COMMIT_GATE"
 
+# Group-commit fault injection.  A sync gate blocks every durable sync call
+# (data and directory fsync alike) while it exists, a fixed delay is added to
+# each sync call, and an optional counter file records how many sync calls
+# were made so an acceptance run can bound the coalescing behaviour.
+SYNC_GATE_ENV = "HISTOGRAM_SYNC_GATE"
+SYNC_DELAY_ENV = "HISTOGRAM_SYNC_DELAY_MS"
+SYNC_COUNT_ENV = "HISTOGRAM_SYNC_COUNT_FILE"
+
+# How long the group-commit sync thread keeps collecting records after the
+# first one of a burst arrives, so concurrently connected instruments share
+# a single flush.  Sized well below one (artificially delayed) sync so a lone
+# instrument still gets its receipt promptly, while a contended burst has
+# time to gather behind the engine lock.
+GROUP_COALESCE_SECONDS = 0.005
+
+
+def _sync_gate_path():
+    return os.environ.get(SYNC_GATE_ENV)
+
+
+def _sync_delay_seconds():
+    raw = os.environ.get(SYNC_DELAY_ENV)
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw) / 1000.0)
+    except ValueError:
+        return 0.0
+
+
+def _count_sync_call():
+    path = os.environ.get(SYNC_COUNT_ENV)
+    if not path:
+        return
+    try:
+        with open(path, "a+", encoding="ascii") as stream:
+            stream.seek(0)
+            raw = stream.read().strip()
+            value = int(raw) + 1 if raw else 1
+            stream.seek(0)
+            stream.truncate()
+            stream.write(str(value))
+            stream.flush()
+    except OSError:
+        pass
+
+
+def fault_fsync(descriptor):
+    """``os.fsync`` with the acceptance delay/gate instrumentation applied."""
+    gate = _sync_gate_path()
+    while gate and os.path.exists(gate):
+        time.sleep(0.02)
+    delay = _sync_delay_seconds()
+    if delay:
+        time.sleep(delay)
+    os.fsync(descriptor)
+    _count_sync_call()
+
+
+def fsync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        fault_fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
 
 def validate_edges(edges):
     if not isinstance(edges, list) or len(edges) > 64:
@@ -378,14 +444,6 @@ def require_edges_int128(edges):
         raise ValueError("edges must be signed 128-bit integers")
 
 
-def fsync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
 def _is_within(outer, inner):
     """True when ``inner`` is the same path as or nested inside ``outer``."""
     outer_real = os.path.realpath(outer)
@@ -393,21 +451,339 @@ def _is_within(outer, inner):
     return inner_real == outer_real or inner_real.startswith(outer_real + os.sep)
 
 
+class DurableState:
+    """The complete business state covered by durable records.
+
+    The engine keeps one bundle that advances in lock-step with the live
+    state in the legacy append path, and a second one that only advances
+    after a group-commit flush has landed on disk.  Reads are always served
+    from the durable bundle, so they never expose an unflushed write.
+    """
+
+    def __init__(self, histogram, next_id, pending, consumers, cases,
+                 max_case, excluded, next_move, stage, last_commit):
+        self.histogram = histogram
+        self.next_id = next_id
+        self.pending = pending
+        self.consumers = consumers
+        self.cases = cases
+        self.max_case = max_case
+        self.excluded = excluded
+        self.next_move = next_move
+        self.stage = stage
+        self.last_commit = last_commit
+
+    @classmethod
+    def from_snapshot_record(cls, record):
+        histogram = Histogram.restore(record["hist"])
+        next_id = record["next_id"]
+        pending = {identifier: value
+                   for identifier, value in record["pending"]}
+        consumers = {}
+        for name in DELIVERY_CONSUMERS:
+            state = record["consumers"][name]
+            batch = state["batch"]
+            last = state["last_ack"]
+            if type(last) is int:
+                # Receipts written before reviews existed carry no exclusion
+                # data; every sample they confirmed counts as passed.
+                last = {"end": last, "start": 0, "exclude": []}
+            elif last is not None:
+                last = {
+                    "end": last["end"],
+                    "start": last.get("start", 0),
+                    "exclude": list(last.get("exclude", [])),
+                }
+            consumers[name] = {
+                "conf": state["conf"],
+                "last_ack": last,
+                "batch": (batch[0], batch[1]) if batch is not None else None,
+            }
+        cases = {
+            entry["case"]: {
+                "start": entry["start"],
+                "end": entry["end"],
+                "values": list(entry["values"]),
+            }
+            for entry in record.get("cases", [])
+        }
+        return cls(
+            histogram,
+            next_id,
+            pending,
+            consumers,
+            cases,
+            record.get("max_case", 0),
+            set(record.get("excluded", [])),
+            record.get("next_move", 1),
+            record.get("stage"),
+            record.get("last_commit"),
+        )
+
+    def apply(self, record):
+        _apply_record(self, record)
+
+
+class DurableView:
+    """Immutable, read-only view of the last fully durable business state.
+
+    Every field is copied when the view is published, so the live state may
+    keep advancing while readers walk a stable, never partially updated
+    picture.  Reads that must only observe persisted facts (``snapshot`` and
+    ``case_read``) are answered from a view; they never take the writer lock
+    and therefore never wait on a slow disk.
+    """
+
+    def __init__(self, state):
+        histogram = state.histogram
+        self.edges = tuple(histogram.edges)
+        self.counts = histogram.snapshot()["counts"]
+        self.version = histogram.version
+        self.next_id = state.next_id
+        self.audit_conf = state.consumers["audit"]["conf"]
+        self.cases = {
+            identifier: {
+                "start": entry["start"],
+                "end": entry["end"],
+                "values": list(entry["values"]),
+            }
+            for identifier, entry in state.cases.items()
+        }
+        self.excluded = frozenset(state.excluded)
+
+    def snapshot(self):
+        # Keep the tuple edges contract of Histogram.snapshot(); counts are
+        # fresh lists per call since callers may hold the response while the
+        # next flush publishes a new view.
+        return {
+            "edges": tuple(self.edges),
+            "counts": list(self.counts),
+            "version": self.version,
+        }
+
+
+def _apply_record(state, record):
+    """Replay one durable record onto a :class:`DurableState` bundle."""
+    kind = record["t"]
+    if kind == "sample":
+        state.histogram.accept(record["value"])
+        if "producer" in record:
+            state.histogram.producers[record["producer"]] = (
+                record["seq"], record["value"], record["layout_version"])
+        state.pending[record["id"]] = record["value"]
+        state.next_id = record["id"] + 1
+        _prune_excluded_state(state)
+    elif kind == "layout":
+        state.histogram.edges = tuple(record["edges"])
+        state.histogram.retired = list(record["retired"])
+        state.histogram.version = record["version"]
+        state.histogram.repair = None
+    elif kind == "claim":
+        state.consumers[record["consumer"]]["batch"] = (
+            record["start"], record["end"])
+    elif kind == "ack":
+        consumer_state = state.consumers[record["consumer"]]
+        consumer_state["conf"] = record["end"]
+        consumer_state["last_ack"] = {
+            "end": record["end"],
+            "start": record.get("start", 0),
+            "exclude": sorted(record.get("exclude", [])),
+        }
+        consumer_state["batch"] = None
+        _reclaim_state(state)
+        if record.get("exclude"):
+            state.excluded.update(record["exclude"])
+            _prune_excluded_state(state)
+    elif kind == "case_open":
+        state.cases[record["case"]] = {
+            "start": record["start"],
+            "end": record["end"],
+            "values": list(record["values"]),
+        }
+        state.max_case = max(state.max_case, record["case"])
+    elif kind == "case_close":
+        del state.cases[record["case"]]
+        _prune_excluded_state(state)
+    elif kind == "repair_id":
+        state.histogram.next_repair = max(
+            state.histogram.next_repair, record["id"] + 1)
+    elif kind == "move_stage":
+        state.next_move = max(state.next_move, record["move"] + 1)
+        state.stage = record["stage"]
+    elif kind == "move_drop":
+        state.next_move = max(state.next_move, record["move"] + 1)
+        if state.stage is not None and state.stage["move"] == record["move"]:
+            state.stage = None
+    else:
+        raise ValueError("corrupt state directory")
+
+
+def _reclaim_state(state):
+    watermark = min(each["conf"] for each in state.consumers.values())
+    while state.pending and next(iter(state.pending)) <= watermark:
+        state.pending.pop(next(iter(state.pending)))
+
+
+def _prune_excluded_state(state):
+    """Drop review decisions that no investigation can ever observe.
+
+    An exclusion matters only while its sample is still inside the exact
+    retention window (a future case may cover it) or pinned by an open
+    investigation.  Everything else is forgotten, keeping the durable state
+    bounded.
+    """
+    if not state.excluded:
+        return
+    base = state.next_id - len(state.histogram.recent)
+    pinned = set()
+    for entry in state.cases.values():
+        pinned.update(range(entry["start"], entry["end"] + 1))
+    state.excluded = {
+        identifier for identifier in state.excluded
+        if identifier >= base or identifier in pinned
+    }
+
+
+class _GroupEntry:
+    """One request waiting for its group-commit flush to become durable."""
+
+    __slots__ = ("record", "event", "error")
+
+    def __init__(self, record):
+        self.record = record
+        self.event = threading.Event()
+        self.error = None
+
+
+class _Pending:
+    """A group-mode result whose durability is awaited outside the engine lock.
+
+    Handlers return this instead of blocking; ``apply`` waits on the entry
+    after releasing the lock and then hands ``receipt`` back to the client.
+    """
+
+    __slots__ = ("entry", "receipt", "inflight_key")
+
+    def __init__(self, entry, receipt, inflight_key=None):
+        self.entry = entry
+        self.receipt = receipt
+        self.inflight_key = inflight_key
+
+
+class _ResendWait:
+    """A replay whose first attempt may still be flushing.
+
+    ``entry`` is the in-flight entry of the identical first request, or None
+    when it has already settled.  ``apply`` waits outside the engine lock so
+    the sync thread can finish the flush.
+    """
+
+    __slots__ = ("entry", "receipt")
+
+    def __init__(self, entry, receipt):
+        self.entry = entry
+        self.receipt = receipt
+
+
+class _LiveBundle:
+    """Adapter exposing the engine's live attributes as a state bundle.
+
+    Container fields are shared references, so record replay mutates the
+    engine's own dictionaries; scalar fields proxy through properties so an
+    assignment inside the shared replay code lands on the engine itself.
+    """
+
+    def __init__(self, engine):
+        self._engine = engine
+
+    @property
+    def histogram(self):
+        return self._engine.histogram
+
+    @property
+    def next_id(self):
+        return self._engine.next_id
+
+    @next_id.setter
+    def next_id(self, value):
+        self._engine.next_id = value
+
+    @property
+    def pending(self):
+        return self._engine.pending
+
+    @property
+    def consumers(self):
+        return self._engine.consumers
+
+    @property
+    def cases(self):
+        return self._engine.cases
+
+    @property
+    def max_case(self):
+        return self._engine.max_case
+
+    @max_case.setter
+    def max_case(self, value):
+        self._engine.max_case = value
+
+    @property
+    def excluded(self):
+        return self._engine.excluded
+
+    @excluded.setter
+    def excluded(self, value):
+        self._engine.excluded = value
+
+    @property
+    def next_move(self):
+        return self._engine.next_move
+
+    @next_move.setter
+    def next_move(self, value):
+        self._engine.next_move = value
+
+    @property
+    def stage(self):
+        return self._engine.stage
+
+    @stage.setter
+    def stage(self, value):
+        self._engine.stage = value
+
+    @property
+    def last_commit(self):
+        return self._engine.last_commit
+
+    @last_commit.setter
+    def last_commit(self, value):
+        self._engine.last_commit = value
+
+
 class PersistentEngine:
     """Durable histogram plus the archive/audit delivery machinery.
 
-    Every mutation that can be acknowledged is written and fsynced before the
-    in-memory state is changed, so an acknowledged operation is never lost and
-    an operation interrupted by SIGKILL either replays completely or not at
-    all.
+    Every mutation that can be acknowledged is written and fsynced before its
+    receipt is sent, so an acknowledged operation is never lost and an
+    operation interrupted by SIGKILL either replays completely or not at all.
+
+    In the default mode each mutation flushes the write-ahead log on its own.
+    With ``group_commit`` a background sync thread coalesces the records of a
+    burst into one flush; a request thread still blocks until its own record
+    is durable, so every successful receipt keeps meaning "this request is on
+    disk".  Reads are answered from a separate durable view and never wait on
+    the log, which keeps them responsive while a flush is stalled.
     """
 
-    def __init__(self, directory, edges, retain, anchor_path=None):
+    def __init__(self, directory, edges, retain, anchor_path=None,
+                 group_commit=False):
         if type(retain) is not int or not 0 <= retain <= MAX_RETAIN:
             raise ValueError("retain must be an integer between 0 and 1024")
         bootstrap_edges = validate_edges(edges)
         require_edges_int128(bootstrap_edges)
 
+        self.group_commit = bool(group_commit)
         self.anchor_path = os.path.abspath(anchor_path) if anchor_path else None
         # An anchor already committed wins over the startup --state-dir, even
         # when the original directory no longer exists.
@@ -424,7 +800,7 @@ class PersistentEngine:
             os.close(self.lock_fd)
             raise StateLockedError(self.directory) from error
 
-        self.lock = threading.RLock()
+        self.lock = threading.Lock()
         # Serialises whole disk_commit calls, including the unlocked pause, so
         # two handovers can never interleave; sample traffic never takes it.
         self.commit_lock = threading.Lock()
@@ -465,10 +841,72 @@ class PersistentEngine:
                 self._load()
             else:
                 raise ValueError("state directory contains unknown files")
+            # The durable bundle mirrors the live state at startup; in group
+            # mode it only advances after each flush has reached disk.
+            self.durable = self._build_durable_bundle()
+            self.view = DurableView(self.durable)
+            self._init_group_commit()
         except BaseException:
             fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
             os.close(self.lock_fd)
             raise
+
+    def _build_durable_bundle(self):
+        """An independent deep copy of the current live business state."""
+        # Histogram.restore gives a fresh object without the live lock, and
+        # capture() already deep-copies every field it contains.
+        return DurableState(
+            Histogram.restore(self.histogram.capture()),
+            self.next_id,
+            dict(self.pending),
+            {
+                name: {
+                    "conf": state["conf"],
+                    "last_ack": (
+                        dict(state["last_ack"])
+                        if state["last_ack"] is not None else None),
+                    "batch": (
+                        (state["batch"][0], state["batch"][1])
+                        if state["batch"] is not None else None),
+                }
+                for name, state in self.consumers.items()
+            },
+            {
+                identifier: {
+                    "start": entry["start"],
+                    "end": entry["end"],
+                    "values": list(entry["values"]),
+                }
+                for identifier, entry in self.cases.items()
+            },
+            self.max_case,
+            set(self.excluded),
+            self.next_move,
+            None if self.stage is None else dict(self.stage),
+            None if self.last_commit is None else dict(self.last_commit),
+        )
+
+    def _init_group_commit(self):
+        # Group-commit machinery: a single writer owns the log while request
+        # threads only enqueue and wait.  ``switching`` pauses that writer
+        # across a disk handover so no record can be flushed to the old log
+        # once the new directory has been selected.  ``poison`` marks an
+        # unrecoverable disk failure: further mutations fail fast while reads
+        # keep serving the last fully durable view.
+        self.group_queue = deque()
+        self.group_cond = threading.Condition()
+        self.group_inflight = {}
+        self.group_pending = 0
+        self.switching = False
+        self.poison = None
+        self.wal_file = None
+        self.sync_thread = None
+        self.sync_stopping = False
+        if self.group_commit:
+            self.wal_file = open(self.wal_path, "ab")
+            self.sync_thread = threading.Thread(
+                target=self._sync_loop, name="histogram-sync", daemon=True)
+            self.sync_thread.start()
 
     # -- anchor (off-disk pointer selecting the active directory) -----
 
@@ -500,11 +938,22 @@ class PersistentEngine:
         with open(temporary, "wb") as stream:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            fault_fsync(stream.fileno())
         os.replace(temporary, self.anchor_path)
         fsync_directory(os.path.dirname(self.anchor_path) or ".")
 
     def close(self):
+        if self.group_commit:
+            # Flush every acknowledged record before releasing the lock so a
+            # clean stop loses nothing that was ever accepted.
+            with self.group_cond:
+                self.sync_stopping = True
+                self.group_cond.notify_all()
+            self.sync_thread.join(timeout=10)
+            with self.lock:
+                if self.wal_file is not None:
+                    self.wal_file.close()
+                    self.wal_file = None
         with self.lock:
             fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
             os.close(self.lock_fd)
@@ -525,7 +974,7 @@ class PersistentEngine:
         with open(self.wal_path, "wb") as stream:
             stream.write(data)
             stream.flush()
-            os.fsync(stream.fileno())
+            fault_fsync(stream.fileno())
         fsync_directory(self.directory)
         self.wal_size = len(data)
 
@@ -541,7 +990,7 @@ class PersistentEngine:
             with open(self.wal_path, "wb") as stream:
                 stream.write(clean)
                 stream.flush()
-                os.fsync(stream.fileno())
+                fault_fsync(stream.fileno())
             raw = clean
         loaded = False
         for line in raw.splitlines():
@@ -557,6 +1006,74 @@ class PersistentEngine:
             raise ValueError("corrupt state directory")
         self.wal_size = len(raw)
 
+    # -- durable mutations: legacy append and group commit ------------
+
+    def _persist(self, record, inflight_key=None):
+        """Make ``record`` durable and publish it to every state bundle.
+
+        Legacy mode flushes inline.  Group mode eagerly commits to the live
+        state and enqueues under the engine lock (which the caller holds),
+        then returns the pending entry; durability is awaited by ``apply``
+        once the lock is released, so concurrent writers can join the flush
+        and the sync thread can publish without a deadlock.
+        """
+        if not self.group_commit:
+            self._append(record)
+            self._commit(record)
+            self.durable.apply(record)
+            self.view = DurableView(self.durable)
+            return None
+        if self.poison is not None:
+            raise self.poison
+        line = self._encode(record)
+        self._budget_check(len(line), self.wal_size)
+        # Eagerly advance the live state under the engine lock.  The durable
+        # view used by readers only advances once the sync thread has flushed
+        # the record, so unflushed writes stay invisible.
+        self._commit(record)
+        entry = _GroupEntry(record)
+        with self.group_cond:
+            if inflight_key is not None:
+                self.group_inflight[inflight_key] = entry
+            self.group_queue.append(entry)
+            self.group_pending += 1
+            self.group_cond.notify_all()
+        return entry
+
+    def _await_entry(self, entry, inflight_key=None):
+        """Wait for an enqueued record to reach disk, without the engine lock."""
+        entry.event.wait()
+        if inflight_key is not None:
+            with self.group_cond:
+                if self.group_inflight.get(inflight_key) is entry:
+                    del self.group_inflight[inflight_key]
+        if entry.error is not None:
+            raise entry.error
+
+    def _persist_receipt(self, record, receipt):
+        """Persist inline in legacy mode; return an awaitable in group mode."""
+        if not self.group_commit:
+            self._persist(record)
+            return receipt
+        return _Pending(self._persist(record), receipt)
+
+    def _persist_and_wait(self, record):
+        """Durably record ``record`` while the caller holds the engine lock.
+
+        Used by the disk-swap path, which serialises handovers itself: in
+        group mode it enqueues and blocks on the entry directly, so the
+        operation only returns once its own record has reached disk.
+        """
+        if not self.group_commit:
+            self._persist(record)
+            return
+        entry = self._persist(record)
+        self.lock.release()
+        try:
+            self._await_entry(entry)
+        finally:
+            self.lock.acquire()
+
     def _append(self, record):
         line = self._encode(record)
         if self.wal_size + len(line) > WAL_COMPACT_SIZE:
@@ -565,7 +1082,7 @@ class PersistentEngine:
         with open(self.wal_path, "ab") as stream:
             stream.write(line)
             stream.flush()
-            os.fsync(stream.fileno())
+            fault_fsync(stream.fileno())
         self.wal_size += len(line)
 
     def _compact(self):
@@ -577,7 +1094,7 @@ class PersistentEngine:
             with open(self.tmp_path, "wb") as stream:
                 stream.write(data)
                 stream.flush()
-                os.fsync(stream.fileno())
+                fault_fsync(stream.fileno())
             os.replace(self.tmp_path, self.wal_path)
             fsync_directory(self.directory)
         except BaseException:
@@ -585,6 +1102,168 @@ class PersistentEngine:
                 os.unlink(self.tmp_path)
             raise
         self.wal_size = len(data)
+
+    def _drain_group_queue(self):
+        """Block until every enqueued record has reached disk.
+
+        Used while the engine lock is NOT held; it only touches the group
+        condition variables.  Writers may still join the final flush while
+        this waits; the condition is rechecked each time.
+        """
+        with self.group_cond:
+            while self.group_queue or self.group_pending:
+                self.group_cond.wait(timeout=0.05)
+
+    def _drain_group_queue_locked(self):
+        """Drain while the caller holds the engine lock.
+
+        The lock is released during the wait so the sync thread can publish
+        flushed batches (which briefly take it), then reacquired.
+        """
+        self.lock.release()
+        try:
+            self._drain_group_queue()
+        finally:
+            self.lock.acquire()
+
+    def _sync_loop(self):
+        while True:
+            entries = self._take_batch()
+            if not entries:
+                return
+            try:
+                self._flush_group(entries)
+            except BaseException as error:
+                # A bug in the flush itself must never strand waiters: fail
+                # every entry in the batch and poison the engine.
+                self._poison(error, entries)
+
+    def _take_batch(self):
+        with self.group_cond:
+            while True:
+                if self.poison is not None and not self.group_queue:
+                    return []
+                if self.sync_stopping and not self.group_queue:
+                    return []
+                if self.switching:
+                    # A disk handover owns the log until the switch lands.
+                    self.group_cond.wait(timeout=0.02)
+                    continue
+                if self.group_queue:
+                    # An entry is available.  Hold the burst open for the short
+                    # coalesce window, rechecking the predicate on every wake so
+                    # a notify can never be lost: the loop exits either when the
+                    # window elapses or immediately if the queue stays steady.
+                    deadline = time.monotonic() + GROUP_COALESCE_SECONDS
+                    while time.monotonic() < deadline:
+                        self.group_cond.wait(timeout=max(
+                            0.0, deadline - time.monotonic()))
+                    entries = list(self.group_queue)
+                    self.group_queue.clear()
+                    return entries
+                # Nothing queued: wait for a notification, bounded by a timeout
+                # so a missed wakeup can never strand the sync thread.
+                self.group_cond.wait(timeout=0.02)
+
+    def _flush_group(self, entries):
+        payload = b"".join(self._encode(entry.record) for entry in entries)
+        incoming = len(payload)
+        compacted = False
+        try:
+            # The log is compacted by this same thread, so no other writer can
+            # cross the threshold between this check and the write.  When a
+            # compaction lands, the batch's records are already part of the
+            # compacted snapshot and must not be appended again.
+            if self.wal_size + incoming > WAL_COMPACT_SIZE:
+                data = self._compact_group()
+                compacted = True
+            else:
+                self._budget_check(incoming, self.wal_size)
+                self.wal_file.write(payload)
+                self.wal_file.flush()
+                fault_fsync(self.wal_file.fileno())
+        except BaseException as error:
+            self._poison(error, entries)
+            return
+        if not compacted:
+            self.wal_size += incoming
+        with self.lock:
+            if compacted:
+                # The snapshot was built from live state that already includes
+                # every record of this batch, so rebuild the whole durable
+                # bundle from it instead of re-applying the records.
+                record = json.loads(data.decode("utf-8").strip())
+                self.durable = DurableState.from_snapshot_record(record)
+            else:
+                for entry in entries:
+                    self.durable.apply(entry.record)
+            self.view = DurableView(self.durable)
+        self._signal_entries(entries)
+
+    def _signal_entries(self, entries, error=None):
+        for entry in entries:
+            entry.error = error
+            entry.event.set()
+        with self.group_cond:
+            self.group_pending -= len(entries)
+            self.group_cond.notify_all()
+
+    def _poison(self, error, entries):
+        """A disk failure is fatal: fail this batch and everything queued.
+
+        The live state may sit ahead of the last durable view, but the view
+        keeps serving reads of the last complete prefix.  Reopening the
+        directory replays the on-disk prefix exactly.
+        """
+        with self.lock:
+            if self.poison is None:
+                self.poison = error
+            poison = self.poison
+        with self.group_cond:
+            rest = list(self.group_queue)
+            self.group_queue.clear()
+        self._signal_entries(entries, poison)
+        if rest:
+            self._signal_entries(rest, poison)
+
+    def _compact_group(self):
+        """Rewrite the log as one snapshot, driven by the sync thread.
+
+        Only the sync thread ever writes the WAL.  The engine lock is taken
+        just long enough to build the snapshot (capturing every record
+        enqueued so far) and then released across the slow file work, so
+        enqueueing writers never block behind an fsync.  While the rewrite is
+        in flight ``compacting`` parks the sync loop after each batch, hence
+        no record can be appended to the log being replaced; records that
+        arrive during the rewrite stay queued and are flushed afterwards.
+        """
+        with self.lock:
+            data = self._encode(self._snapshot_record())
+            # Old log and new snapshot coexist until the rename lands.
+            if len(data) > SNAPSHOT_BUDGET or self.wal_size + len(data) > STATE_BUDGET:
+                raise RuntimeError("state directory budget exceeded")
+        try:
+            with open(self.tmp_path, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                fault_fsync(stream.fileno())
+            os.replace(self.tmp_path, self.wal_path)
+            fsync_directory(self.directory)
+        except BaseException:
+            if os.path.exists(self.tmp_path):
+                os.unlink(self.tmp_path)
+            raise
+        with self.lock:
+            self.wal_file.close()
+            self.wal_file = open(self.wal_path, "ab")
+            self.wal_size = len(data)
+        return data
+
+    def _reopen_wal_on_switch(self, new_wal_path):
+        """Point the group writer at the handover directory's log."""
+        self.wal_file.close()
+        self.wal_path = new_wal_path
+        self.wal_file = open(new_wal_path, "ab")
 
     def _budget_check(self, incoming, current):
         if incoming > SNAPSHOT_BUDGET or current + incoming > STATE_BUDGET:
@@ -644,124 +1323,33 @@ class PersistentEngine:
     def _restore_snapshot(self, record):
         if record.get("format") != 1:
             raise ValueError("unsupported state directory format")
-        self.histogram = Histogram.restore(record["hist"])
-        self.next_id = record["next_id"]
-        self.pending = {identifier: value for identifier, value in record["pending"]}
-        self.consumers = {}
-        for name in DELIVERY_CONSUMERS:
-            state = record["consumers"][name]
-            batch = state["batch"]
-            last = state["last_ack"]
-            if type(last) is int:
-                # Receipts written before reviews existed carry no exclusion
-                # data; every sample they confirmed counts as passed.
-                last = {"end": last, "start": 0, "exclude": []}
-            elif last is not None:
-                last = {
-                    "end": last["end"],
-                    "start": last.get("start", 0),
-                    "exclude": list(last.get("exclude", [])),
-                }
-            self.consumers[name] = {
-                "conf": state["conf"],
-                "last_ack": last,
-                "batch": (batch[0], batch[1]) if batch is not None else None,
-            }
-        # Directories written before investigations existed have no cases,
-        # no case id watermark and no review decisions.
-        self.cases = {
-            entry["case"]: {
-                "start": entry["start"],
-                "end": entry["end"],
-                "values": list(entry["values"]),
-            }
-            for entry in record.get("cases", [])
-        }
-        self.max_case = record.get("max_case", 0)
-        self.excluded = set(record.get("excluded", []))
-        # Directories written before disk swap existed simply have no moves.
-        self.next_move = record.get("next_move", 1)
-        self.stage = record.get("stage")
-        self.last_commit = record.get("last_commit")
+        durable = DurableState.from_snapshot_record(record)
+        self.histogram = durable.histogram
+        self.next_id = durable.next_id
+        self.pending = durable.pending
+        self.consumers = durable.consumers
+        self.cases = durable.cases
+        self.max_case = durable.max_case
+        self.excluded = durable.excluded
+        self.next_move = durable.next_move
+        self.stage = durable.stage
+        self.last_commit = durable.last_commit
 
     def _commit(self, record):
-        kind = record["t"]
-        if kind == "sample":
-            self.histogram.accept(record["value"])
-            if "producer" in record:
-                self.histogram.producers[record["producer"]] = (
-                    record["seq"], record["value"], record["layout_version"])
-            self.pending[record["id"]] = record["value"]
-            self.next_id = record["id"] + 1
-            self._prune_excluded()
-        elif kind == "layout":
-            self.histogram.edges = tuple(record["edges"])
-            self.histogram.retired = list(record["retired"])
-            self.histogram.version = record["version"]
-            self.histogram.repair = None
-        elif kind == "claim":
-            self.consumers[record["consumer"]]["batch"] = (record["start"], record["end"])
-        elif kind == "ack":
-            state = self.consumers[record["consumer"]]
-            state["conf"] = record["end"]
-            state["last_ack"] = {
-                "end": record["end"],
-                "start": record.get("start", 0),
-                "exclude": sorted(record.get("exclude", [])),
-            }
-            state["batch"] = None
-            self._reclaim()
-            if record.get("exclude"):
-                self.excluded.update(record["exclude"])
-                self._prune_excluded()
-        elif kind == "case_open":
-            self.cases[record["case"]] = {
-                "start": record["start"],
-                "end": record["end"],
-                "values": list(record["values"]),
-            }
-            self.max_case = max(self.max_case, record["case"])
-        elif kind == "case_close":
-            del self.cases[record["case"]]
-            self._prune_excluded()
-        elif kind == "repair_id":
-            self.histogram.next_repair = max(
-                self.histogram.next_repair, record["id"] + 1)
-        elif kind == "move_stage":
-            self.next_move = max(self.next_move, record["move"] + 1)
-            self.stage = record["stage"]
-        elif kind == "move_drop":
-            self.next_move = max(self.next_move, record["move"] + 1)
-            if self.stage is not None and self.stage["move"] == record["move"]:
-                self.stage = None
-        else:
-            raise ValueError("corrupt state directory")
+        # The live bundle and the durable bundle share the same record shape.
+        _apply_record(_LiveBundle(self), record)
 
     def _reclaim(self):
-        watermark = min(state["conf"] for state in self.consumers.values())
-        while self.pending and next(iter(self.pending)) <= watermark:
-            self.pending.pop(next(iter(self.pending)))
+        _reclaim_state(_LiveBundle(self))
 
     def _prune_excluded(self):
-        """Drop review decisions that no investigation can ever observe.
-
-        An exclusion matters only while its sample is still inside the
-        exact retention window (a future case may cover it) or pinned by
-        an open investigation.  Everything else is forgotten, keeping the
-        durable state bounded.
-        """
-        if not self.excluded:
-            return
-        base = self.next_id - len(self.histogram.recent)
-        pinned = set()
-        for entry in self.cases.values():
-            pinned.update(range(entry["start"], entry["end"] + 1))
-        self.excluded = {
-            identifier for identifier in self.excluded
-            if identifier >= base or identifier in pinned
-        }
+        _prune_excluded_state(_LiveBundle(self))
 
     # -- request handling ---------------------------------------------
+
+    # Read-only requests that keep working while a flush failure has poisoned
+    # the engine: they only ever expose the last fully durable view.
+    _READ_OPS = frozenset(("snapshot", "case_read"))
 
     def apply(self, request):
         operation = request.get("op")
@@ -771,38 +1359,74 @@ class PersistentEngine:
             return self._disk_stage(request)
         if operation == "disk_commit":
             return self._disk_commit(request)
-        with self.lock:
-            if operation == "sample":
-                return self._sample(request)
-            if operation == "claim":
-                return self._claim(request)
-            if operation == "ack":
-                return self._ack(request)
-            if operation == "case_open":
-                return self._case_open(request)
-            if operation == "case_read":
-                return self._case_read(request)
-            if operation == "case_close":
-                return self._case_close(request)
+        # Group-mode reads are served from the immutable durable view without
+        # taking the engine lock, so they answer within the read deadline even
+        # when a flush is parked on a slow disk and every writer is blocked.
+        if self.group_commit and operation in self._READ_OPS:
             if operation == "snapshot":
-                return self.histogram.snapshot()
-            if operation == "replace":
-                return self._replace(request)
-            if operation == "repair_begin":
-                return self._repair_begin(request)
-            if operation == "repair_feed":
+                return self.view.snapshot()
+            return self._case_read(request)
+        with self.lock:
+            if self.group_commit and self.poison is not None \
+                    and operation not in self._READ_OPS:
+                raise self.poison
+            if operation == "sample":
+                result = self._sample(request)
+            elif operation == "claim":
+                result = self._claim(request)
+            elif operation == "ack":
+                result = self._ack(request)
+            elif operation == "case_open":
+                result = self._case_open(request)
+            elif operation == "case_read":
+                return self._case_read(request)
+            elif operation == "case_close":
+                result = self._case_close(request)
+            elif operation == "snapshot":
+                # Legacy mode: the in-memory state is always the durable one.
+                return self.view.snapshot()
+            elif operation == "replace":
+                result = self._replace(request)
+            elif operation == "repair_begin":
+                result = self._repair_begin(request)
+            elif operation == "repair_feed":
                 return self.histogram.repair_feed(request)
-            if operation == "repair_finish":
-                return self._repair_finish(request)
-            if operation == "repair_cancel":
+            elif operation == "repair_finish":
+                result = self._repair_finish(request)
+            elif operation == "repair_cancel":
                 return self.histogram.repair_cancel(request)
-            raise ValueError("unknown operation")
+            else:
+                raise ValueError("unknown operation")
+        # Group mode: the handler enqueued a record while holding the lock.
+        # Await its durability outside it so other writers can join the same
+        # flush and the sync thread can publish the durable view.
+        if self.group_commit and isinstance(result, _ResendWait):
+            if result.entry is not None:
+                result.entry.event.wait()
+                if result.entry.error is not None:
+                    raise result.entry.error
+            elif self.poison is not None:
+                raise self.poison
+            return result.receipt
+        if self.group_commit and isinstance(result, _Pending):
+            self._await_entry(result.entry, result.inflight_key)
+            return result.receipt
+        return result
 
     def _sample(self, request):
         prepared = self.histogram.prepare_sample(request)
         if prepared[0] == "resend":
             # Replays, conflicts, order and stale-version checks all happen
             # before the capacity gate, and none of them consume an id.
+            if self.group_commit:
+                # The original identical request may still be queued for a
+                # flush.  Hand its entry back so apply waits OUTSIDE the
+                # engine lock: blocking here would deadlock the sync thread,
+                # which needs that lock to publish the durable view.
+                key = ("sample", request["producer"], request["seq"])
+                with self.group_cond:
+                    entry = self.group_inflight.get(key)
+                return _ResendWait(entry, {"version": prepared[1]})
             return {"version": prepared[1]}
         if prepared[0] == "numbered":
             _, value, producer, sequence, version = prepared
@@ -813,18 +1437,20 @@ class PersistentEngine:
                 "t": "sample", "id": self.next_id, "value": value,
                 "producer": producer, "seq": sequence, "layout_version": version,
             }
-            self._append(record)
-            self._commit(record)
-            return {"version": version}
+            if not self.group_commit:
+                self._persist(record)
+                return {"version": version}
+            entry = self._persist(
+                record, inflight_key=("sample", producer, sequence))
+            return _Pending(entry, {"version": version},
+                            ("sample", producer, sequence))
 
         value = prepared[1]
         require_int128(value)
         if len(self.pending) >= MAX_PENDING:
             raise ValueError("delivery_full")
         record = {"t": "sample", "id": self.next_id, "value": value}
-        self._append(record)
-        self._commit(record)
-        return {"version": self.histogram.version}
+        return self._persist_receipt(record, {"version": self.histogram.version})
 
     def _claim(self, request):
         consumer = request.get("consumer")
@@ -845,8 +1471,14 @@ class PersistentEngine:
                 return {"items": [], "end": start}
             end = identifiers[-1]
             record = {"t": "claim", "consumer": consumer, "start": start, "end": end}
-            self._append(record)
-            self._commit(record)
+            receipt = {
+                "items": [
+                    {"id": identifier, "value": self.pending[identifier]}
+                    for identifier in range(start + 1, end + 1)
+                ],
+                "end": end,
+            }
+            return self._persist_receipt(record, receipt)
         return {
             "items": [
                 {"id": identifier, "value": self.pending[identifier]}
@@ -892,9 +1524,7 @@ class PersistentEngine:
             record = {"t": "ack", "consumer": consumer, "start": batch[0], "end": end}
             if exclude:
                 record["exclude"] = sorted(exclude)
-            self._append(record)
-            self._commit(record)
-            return {"ack": end}
+            return self._persist_receipt(record, {"ack": end})
         last = state["last_ack"]
         if last is not None and end == last["end"]:
             # Re-sending the most recent acknowledgement: the same
@@ -934,9 +1564,7 @@ class PersistentEngine:
         values = list(self.histogram.recent)[start - base:end - base + 1]
         record = {"t": "case_open", "case": case, "start": start, "end": end,
                   "values": values}
-        self._append(record)
-        self._commit(record)
-        return {"case": case}
+        return self._persist_receipt(record, {"case": case})
 
     def _case_read(self, request):
         case = request.get("case")
@@ -946,17 +1574,19 @@ class PersistentEngine:
                 or type(after) is not int
                 or type(limit) is not int or not 1 <= limit <= MAX_CASE_READ):
             raise ValueError("invalid_case")
-        entry = self.cases.get(case)
+        # Only the last fully durable state may answer an investigation, so a
+        # review whose sync is still pending cannot make a case readable.
+        entry = self.view.cases.get(case)
         if entry is None:
             raise ValueError("case_stale")
         if not entry["start"] - 1 <= after <= entry["end"]:
             raise ValueError("invalid_case")
-        if self.consumers["audit"]["conf"] < entry["end"]:
+        if self.view.audit_conf < entry["end"]:
             raise ValueError("case_unreviewed")
         stop = min(after + limit, entry["end"])
         items = []
         for identifier in range(after + 1, stop + 1):
-            if identifier in self.excluded:
+            if identifier in self.view.excluded:
                 items.append({"id": identifier, "excluded": True})
             else:
                 items.append({
@@ -972,9 +1602,7 @@ class PersistentEngine:
         if case not in self.cases:
             raise ValueError("case_stale")
         record = {"t": "case_close", "case": case}
-        self._append(record)
-        self._commit(record)
-        return {"closed": True}
+        return self._persist_receipt(record, {"closed": True})
 
     def _replace(self, request):
         edges, retired, version = self.histogram.plan_replace(
@@ -983,27 +1611,42 @@ class PersistentEngine:
         record = {
             "t": "layout", "edges": list(edges), "retired": retired, "version": version,
         }
-        self._append(record)
-        self._commit(record)
-        return self.histogram.snapshot()
+        if not self.group_commit:
+            self._persist(record)
+            return self.histogram.snapshot()
+        # The eager commit already advanced the live layout; the receipt is
+        # the snapshot of the live (not yet durable) state, matching legacy
+        # behaviour where the receipt follows the same in-memory commit.
+        entry = self._persist(record)
+        return _Pending(entry, self.histogram.snapshot())
 
     def _repair_begin(self, request):
         identifier, edges = self.histogram.plan_repair_begin(request)
         require_edges_int128(edges)
         record = {"t": "repair_id", "id": identifier}
-        self._append(record)
-        self._commit(record)
+        if not self.group_commit:
+            self._persist(record)
+            self.histogram.commit_repair_begin(identifier, edges)
+            return {"repair": identifier, "cutoff": self.histogram.expired}
+        entry = self._persist(record)
+        receipt = {"repair": identifier, "cutoff": self.histogram.expired}
+        pending = _Pending(entry, receipt)
+        # The repair object is in-memory only; start it now so a repair_feed
+        # on the same connection can follow.  Its durability only requires the
+        # repair_id record already enqueued.
         self.histogram.commit_repair_begin(identifier, edges)
-        return {"repair": identifier, "cutoff": self.histogram.expired}
+        return pending
 
     def _repair_finish(self, request):
         edges, counts, version = self.histogram.plan_repair_finish(request)
         record = {
             "t": "layout", "edges": list(edges), "retired": counts, "version": version,
         }
-        self._append(record)
-        self._commit(record)
-        return self.histogram.snapshot()
+        if not self.group_commit:
+            self._persist(record)
+            return self.histogram.snapshot()
+        entry = self._persist(record)
+        return _Pending(entry, self.histogram.snapshot())
 
     # -- online disk swap ---------------------------------------------
 
@@ -1035,6 +1678,13 @@ class PersistentEngine:
     def _disk_stage(self, request):
         target = request.get("target")
         with self.lock:
+            # In group mode the preparation must describe a point that is
+            # fully on disk, so every queued record is flushed before the
+            # snapshot is taken.  The engine lock is released while waiting;
+            # other writers may still join the final flush, but the snapshot
+            # is rebuilt under the lock once the queue has fully drained.
+            if self.group_commit:
+                self._drain_group_queue_locked()
             if self.stage is not None:
                 raise ValueError("move_busy")
             self._validate_target(target)
@@ -1071,7 +1721,7 @@ class PersistentEngine:
             with open(preview_wal, "wb") as stream:
                 stream.write(snapshot_data)
                 stream.flush()
-                os.fsync(stream.fileno())
+                fault_fsync(stream.fileno())
             fsync_directory(preview_dir)
             # Pause point for the operator scenario: old-disk traffic is not
             # blocked because the engine lock was released above.
@@ -1082,7 +1732,7 @@ class PersistentEngine:
             with open(manifest_path, "wb") as stream:
                 stream.write(manifest_data)
                 stream.flush()
-                os.fsync(stream.fileno())
+                fault_fsync(stream.fileno())
             fsync_directory(target)
         except BaseException:
             shutil.rmtree(preview_dir, ignore_errors=True)
@@ -1111,9 +1761,11 @@ class PersistentEngine:
                 "wal_bytes": manifest["wal_bytes"],
             }
             record = {"t": "move_stage", "move": move, "stage": stage}
-            self._append(record)
-            self._commit(record)
             self.stage_targets.discard(reserved)
+        # No engine lock is held here; the disk-swap path serialises itself
+        # with commit_lock, so take the engine lock just for the durable write.
+        with self.lock:
+            self._persist_and_wait(record)
         return {"move": move, "preview": preview_dir, "end": end}
 
     def _load_manifest(self, stage):
@@ -1154,8 +1806,8 @@ class PersistentEngine:
 
     def _drop_stage(self, stage):
         record = {"t": "move_drop", "move": stage["move"]}
-        self._append(record)
-        self._commit(record)
+        # Called while the engine lock is held inside disk_commit.
+        self._persist_and_wait(record)
         shutil.rmtree(stage["preview"], ignore_errors=True)
         if os.path.exists(stage["manifest"]):
             os.unlink(stage["manifest"])
@@ -1245,7 +1897,16 @@ class PersistentEngine:
                     new_lock_fd = self._acquire_new_lock(stage)
                     if new_lock_fd is None:
                         raise ValueError("move_damaged")
-                    return self._finish_switch(stage, handoff, commit, new_lock_fd)
+                    if self.group_commit:
+                        # No queued record may exist without a live process:
+                        # this path is an in-process retry of an interrupted
+                        # handover, so simply point the writer at the new log.
+                        self._point_group_writer_at_switch(stage, handoff)
+                    result = self._finish_switch(
+                        stage, handoff, commit, new_lock_fd)
+                    if self.group_commit:
+                        self._release_group_switch()
+                    return result
 
                 try:
                     self._verify_preview(stage)
@@ -1259,38 +1920,76 @@ class PersistentEngine:
             # stalled. Nothing on the new disk has changed yet.
             self._wait_gate(COMMIT_GATE_ENV)
 
-            with self.lock:
-                # State may have advanced during the pause; the handoff
-                # snapshot is taken at the latest consistent point, so nothing
-                # acknowledged in the meantime is lost.
-                if self.stage is None or move != self.stage["move"]:
-                    raise ValueError("move_stale")
-                end = self.next_id - 1
-                handoff = self._encode(
-                    self._snapshot_record(
-                        stage=None, last_commit={"move": move, "end": end}))
-                if len(handoff) > SNAPSHOT_BUDGET:
-                    raise RuntimeError("target disk budget exceeded")
-                new_tmp = os.path.join(stage["preview"], TMP_NAME)
-                new_wal = os.path.join(stage["preview"], WAL_NAME)
-                try:
-                    with open(new_tmp, "wb") as stream:
-                        stream.write(handoff)
-                        stream.flush()
-                        os.fsync(stream.fileno())
-                    os.replace(new_tmp, new_wal)
-                    fsync_directory(stage["preview"])
-                    if self._regular_file_bytes(stage["target"]) > STATE_BUDGET:
+            # Group mode: every record acknowledged up to the handover point
+            # must be on disk before the snapshot is taken, and the sync
+            # thread must not write the old log while the directories swap.
+            if self.group_commit:
+                self._drain_group_queue()
+
+            try:
+                with self.lock:
+                    if self.group_commit:
+                        # Set under the engine lock so the state used for the
+                        # handoff snapshot is exactly the flushed prefix and
+                        # the sync thread cannot append to the old log again.
+                        with self.group_cond:
+                            self.switching = True
+                            self.group_cond.notify_all()
+                    # State may have advanced during the pause; the handoff
+                    # snapshot is taken at the latest consistent point, so
+                    # nothing acknowledged in the meantime is lost.
+                    if self.stage is None or move != self.stage["move"]:
+                        raise ValueError("move_stale")
+                    end = self.next_id - 1
+                    handoff = self._encode(
+                        self._snapshot_record(
+                            stage=None, last_commit={"move": move, "end": end}))
+                    if len(handoff) > SNAPSHOT_BUDGET:
                         raise RuntimeError("target disk budget exceeded")
-                except BaseException:
-                    if os.path.exists(new_tmp):
-                        os.unlink(new_tmp)
-                    raise
-                new_lock_fd = self._acquire_new_lock(stage)
-                if new_lock_fd is None:
-                    raise ValueError("move_damaged")
-                return self._finish_switch(
-                    stage, handoff, {"move": move, "end": end}, new_lock_fd)
+                    new_tmp = os.path.join(stage["preview"], TMP_NAME)
+                    new_wal = os.path.join(stage["preview"], WAL_NAME)
+                    try:
+                        with open(new_tmp, "wb") as stream:
+                            stream.write(handoff)
+                            stream.flush()
+                            fault_fsync(stream.fileno())
+                        os.replace(new_tmp, new_wal)
+                        fsync_directory(stage["preview"])
+                        if self._regular_file_bytes(stage["target"]) > STATE_BUDGET:
+                            raise RuntimeError("target disk budget exceeded")
+                    except BaseException:
+                        if os.path.exists(new_tmp):
+                            os.unlink(new_tmp)
+                        raise
+                    new_lock_fd = self._acquire_new_lock(stage)
+                    if new_lock_fd is None:
+                        raise ValueError("move_damaged")
+                    if self.group_commit:
+                        # Swap the persistent handle under the engine lock so
+                        # the sync thread's next group lands on the new log.
+                        self._point_group_writer_at_switch(stage, handoff)
+                    result = self._finish_switch(
+                        stage, handoff, {"move": move, "end": end}, new_lock_fd)
+            finally:
+                if self.group_commit:
+                    self._release_group_switch()
+            return result
+
+    def _point_group_writer_at_switch(self, stage, handoff_data):
+        """Repoint the group writer at the new directory's compacted log."""
+        new_wal = os.path.join(stage["preview"], WAL_NAME)
+        self._reopen_wal_on_switch(new_wal)
+        # The handover snapshot carries the complete durable prefix; rebuild
+        # the read view from it so reads cannot observe records missing from
+        # the new log.
+        record = json.loads(handoff_data.decode("utf-8").strip())
+        self.durable = DurableState.from_snapshot_record(record)
+        self.view = DurableView(self.durable)
+
+    def _release_group_switch(self):
+        with self.group_cond:
+            self.switching = False
+            self.group_cond.notify_all()
 
     def _acquire_new_lock(self, stage):
         try:
@@ -1343,6 +2042,9 @@ def main():
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--state-anchor", default=None,
                         help="off-disk pointer selecting the active state directory")
+    parser.add_argument("--group-commit", action="store_true",
+                        help="coalesce durable syncs across concurrent writers "
+                             "while keeping every receipt durable")
     arguments = parser.parse_args()
 
     engine = None
@@ -1350,7 +2052,8 @@ def main():
         try:
             engine = PersistentEngine(
                 arguments.state_dir, arguments.edges, arguments.retain,
-                anchor_path=arguments.state_anchor)
+                anchor_path=arguments.state_anchor,
+                group_commit=arguments.group_commit)
         except StateLockedError:
             print("histogram: state directory is already in use", file=sys.stderr)
             raise SystemExit(1)
@@ -1361,6 +2064,8 @@ def main():
     else:
         if arguments.state_anchor:
             parser.error("--state-anchor requires --state-dir")
+        if arguments.group_commit:
+            parser.error("--group-commit requires --state-dir")
         histogram = Histogram(arguments.edges, arguments.retain)
 
     with Server(("127.0.0.1", arguments.port), histogram, engine) as server:

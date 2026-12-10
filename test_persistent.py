@@ -4,8 +4,11 @@ import json
 import os
 import shutil
 import tempfile
+import threading
+import time
 import unittest
 
+import histogram
 from histogram import (
     INT128_MAX,
     INT128_MIN,
@@ -1173,6 +1176,270 @@ class DiskSwapTests(PersistentCase):
         self.assertIsNone(reopened.last_commit)
         self.assertEqual(call(reopened, "sample", value=2)["version"], 1)
         reopened.close()
+
+
+class GroupCommitTests(PersistentCase):
+    """Group-commit coalescing and the durable-only read view."""
+
+    def setUp(self):
+        super().setUp()
+        self._real_fsync = histogram.fault_fsync
+        self.gate = threading.Event()
+        self.gate.set()
+        self.calls = {"data": 0, "dir": 0}
+        self._lock = threading.Lock()
+
+        def fake_fsync(descriptor):
+            # Data fsyncs all go through fault_fsync; directory fsyncs go
+            # through the separately patched fsync_directory.  A small delay
+            # emulates a slow disk so a realistically scheduled burst lands
+            # inside a single flush instead of outrunning thread scheduling.
+            self.gate.wait()
+            time.sleep(0.01)
+            with self._lock:
+                self.calls["data"] += 1
+
+        histogram.fault_fsync = fake_fsync
+        self._real_dir_fsync = histogram.fsync_directory
+
+        def fake_dir_fsync(path):
+            self.gate.wait()
+            time.sleep(0.01)
+            with self._lock:
+                self.calls["dir"] += 1
+
+        histogram.fsync_directory = fake_dir_fsync
+
+    def tearDown(self):
+        self.gate.set()
+        histogram.fault_fsync = self._real_fsync
+        histogram.fsync_directory = self._real_dir_fsync
+        super().tearDown()
+
+    def engine(self, edges=(10, 20), retain=8):
+        return PersistentEngine(self.dir, list(edges), retain, group_commit=True)
+
+    def reopen(self, edges=(999,), retain=999):
+        return PersistentEngine(self.dir, list(edges), retain, group_commit=True)
+
+    def _drain(self, engine, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with engine.group_cond:
+                if not engine.group_queue and not engine.group_pending:
+                    return
+            time.sleep(0.005)
+        raise AssertionError("group queue did not drain")
+
+    def test_burst_shares_one_data_sync_and_view_advances_after_flush(self):
+        engine = self.engine()
+        answers = []
+
+        def emit(index):
+            answers.append(call(engine, "sample", value=index + 1,
+                                producer=index + 1, seq=1, expected_version=1))
+
+        threads = [threading.Thread(target=emit, args=(i,)) for i in range(16)]
+        baseline = self.calls["data"]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self._drain(engine)
+        self.assertEqual(answers, [{"version": 1}] * 16)
+        # The whole burst is coalesced into at most one data fsync.
+        self.assertLessEqual(self.calls["data"] - baseline, 1)
+        self.assertEqual(sum(call(engine, "snapshot")["counts"]), 16)
+        engine.close()
+
+    def test_reads_show_old_state_while_a_flush_is_paused(self):
+        engine = self.engine()
+        self.assertEqual(call(engine, "sample", value=5), {"version": 1})
+        before = call(engine, "snapshot")
+        # Pause the disk, then accept a write whose flush cannot complete.
+        self.gate.clear()
+        holder = threading.Thread(
+            target=lambda: call(engine, "sample", value=6))
+        holder.start()
+        # Wait until the record is queued but not yet durable.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with engine.group_cond:
+                if engine.group_pending:
+                    break
+            time.sleep(0.005)
+        # Reads never wait on the disk and never see the unflushed write.
+        self.assertEqual(call(engine, "snapshot"), before)
+        self.assertEqual(sum(call(engine, "snapshot")["counts"]), 1)
+        self.gate.set()
+        holder.join(timeout=5)
+        self._drain(engine)
+        self.assertEqual(sum(call(engine, "snapshot")["counts"]), 2)
+        engine.close()
+
+    def test_case_read_waits_for_the_review_flush(self):
+        engine = self.engine(retain=8)
+        for value in range(1, 5):
+            call(engine, "sample", value=value)
+        call(engine, "case_open", case=1, start=1, end=4)
+        call(engine, "claim", consumer="audit", limit=4)
+        # The interval is unreviewed, and stays so while the ack is unflushed.
+        self.assertEqual(
+            error_of(engine, "case_read", case=1, after=0, limit=64),
+            "case_unreviewed")
+        self.gate.clear()
+        holder = threading.Thread(
+            target=lambda: call(engine, "ack", consumer="audit", end=4))
+        holder.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            with engine.group_cond:
+                if engine.group_pending:
+                    break
+            time.sleep(0.005)
+        # The ack receipt has not gone out and its effect is not durable yet.
+        self.assertEqual(
+            error_of(engine, "case_read", case=1, after=0, limit=64),
+            "case_unreviewed")
+        self.gate.set()
+        holder.join(timeout=5)
+        self._drain(engine)
+        page = call(engine, "case_read", case=1, after=0, limit=64)
+        self.assertEqual([item["id"] for item in page["items"]], [1, 2, 3, 4])
+        engine.close()
+
+    def test_concurrent_identical_resend_counts_once(self):
+        engine = self.engine()
+        request = dict(value=9, producer=7, seq=1, expected_version=1)
+        answers = []
+
+        def emit():
+            answers.append(call(engine, "sample", **request))
+
+        threads = [threading.Thread(target=emit) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self._drain(engine)
+        self.assertEqual(answers, [{"version": 1}] * 4)
+        self.assertEqual(sum(call(engine, "snapshot")["counts"]), 1)
+        claimed = call(engine, "claim", consumer="archive", limit=10)
+        self.assertEqual([item["id"] for item in claimed["items"]], [1])
+        engine.close()
+
+    def test_race_for_last_slot_admits_one(self):
+        engine = self.engine(retain=0)
+        for index in range(MAX_PENDING - 1):
+            self.assertNotIn("error", call(engine, "sample", value=index))
+        # Two fresh producers contend for the single remaining slot; only one
+        # may win, and the loser consumes neither an id nor a sequence.
+        outcomes = []
+
+        def grab(producer):
+            outcomes.append((producer, call(
+                engine, "sample", value=producer, producer=producer,
+                seq=1, expected_version=1)))
+
+        threads = [threading.Thread(target=grab, args=(p,)) for p in (1, 2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+        self._drain(engine)
+        self.assertEqual(len(engine.pending), MAX_PENDING)
+        errors = [answer.get("error") for _p, answer in outcomes]
+        self.assertEqual(sorted(error for error in errors if error),
+                         ["delivery_full"])
+        self.assertEqual([error for error in errors if error is None], [None])
+        self.assertEqual(engine.next_id, MAX_PENDING + 1)
+        # The refused producer can use its sequence once a slot frees.
+        call(engine, "claim", consumer="archive", limit=1)
+        call(engine, "ack", consumer="archive", end=1)
+        call(engine, "claim", consumer="audit", limit=1)
+        call(engine, "ack", consumer="audit", end=1)
+        refused = next(
+            producer for producer, answer in outcomes if "error" in answer)
+        self.assertEqual(
+            call(engine, "sample", value=refused, producer=refused,
+                 seq=1, expected_version=1),
+            {"version": 1})
+        self.assert_budget(engine)
+        engine.close()
+
+    def test_single_connection_keeps_ingesting(self):
+        engine = self.engine()
+        for index in range(20):
+            self.assertEqual(
+                call(engine, "sample", value=index, producer=3,
+                     seq=index + 1, expected_version=1),
+                {"version": 1})
+        self._drain(engine)
+        self.assertEqual(sum(call(engine, "snapshot")["counts"]), 20)
+        engine.close()
+
+    def test_log_compaction_stays_in_budget_and_preserves_state(self):
+        engine = self.engine(retain=1)
+        total = 400
+        for index in range(total):
+            self.assertNotIn("error", call(engine, "sample", value=index % 7))
+            for consumer in ("archive", "audit"):
+                call(engine, "claim", consumer=consumer, limit=64)
+                batch = engine.consumers[consumer]["batch"]
+                if batch is not None:
+                    self.assertNotIn(
+                        "error",
+                        call(engine, "ack", consumer=consumer, end=batch[1]))
+            self._drain(engine)
+        self._drain(engine)
+        self.assertFalse(os.path.exists(engine.tmp_path))
+        self.assert_budget(engine)
+        snapshot = call(engine, "snapshot")
+        self.assertEqual(sum(snapshot["counts"]), total)
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(call(reopened, "snapshot"), snapshot)
+        self.assert_budget(reopened)
+        reopened.close()
+
+    def test_state_survives_reopen_without_losing_or_repeating(self):
+        engine = self.engine(retain=4)
+        for index in range(6):
+            call(engine, "sample", value=index + 1)
+        call(engine, "claim", consumer="archive", limit=3)
+        call(engine, "ack", consumer="archive", end=3)
+        snapshot = call(engine, "snapshot")
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(call(reopened, "snapshot"), snapshot)
+        self.assertEqual(
+            call(reopened, "claim", consumer="archive", limit=10)["end"], 6)
+        reopened.close()
+
+    def test_disk_failure_poisons_writes_but_reads_keep_working(self):
+        engine = self.engine()
+        call(engine, "sample", value=1)
+        before = call(engine, "snapshot")
+
+        def boom(descriptor):
+            raise OSError("simulated disk failure")
+
+        histogram.fault_fsync = boom
+        try:
+            engine.apply({"op": "sample", "value": 2})
+            raised = None
+        except OSError as error:
+            raised = str(error)
+        self.assertIn("simulated disk failure", raised)
+        self._drain(engine)
+        # Reads keep serving the last fully durable view.
+        self.assertEqual(call(engine, "snapshot"), before)
+        # Further writes fail fast with the same disk error.
+        with self.assertRaises(OSError):
+            engine.apply({"op": "sample", "value": 3})
+        engine.close()
 
 
 if __name__ == "__main__":

@@ -116,6 +116,51 @@ connections with SIGKILL restarts, including the 128-slot backpressure flow,
 stable batches, archive-based exact rebucketing and a 24576-sample churn loop
 with per-batch value, id, bucket-count and directory-size cross-checks.
 
+## Group commit and durable-only reads (`--group-commit`)
+
+Persistent mode accepts an optional `--group-commit` switch. Without it the
+service behaves exactly as before: each acknowledged mutation waits on its own
+fsync. With the switch on, a background sync thread coalesces the records of a
+concurrent burst into a single write-and-fsync cycle. Each instrument still
+uses its own independent TCP line JSON connection and never has to negotiate a
+batch or wait for another instrument; a single instrument keeps ingesting
+normally too. The switch is purely opt-in and opens an existing state
+directory unchanged, so a directory can be reopened either way.
+
+Every successful receipt still means that exact request is on disk: a request
+thread hands its record to the sync thread and blocks until the flush covering
+it completes, so durability guarantees, the global ordering of writes and the
+per-connection request order are all preserved. Concurrent identical resends
+of one `producer`/`seq` still count once, and the conflict, skip, stale-layout
+and 128-slot capacity judgements keep their original precedence; the loser of
+a race for the last slot consumes neither an id nor a producer sequence.
+
+Two copies of the business state are maintained: the live state, which
+advances as soon as a request is accepted, and an immutable *durable view*
+that only advances after a flush reaches disk. `snapshot` and `case_read` are
+answered from the durable view without taking the writer lock, so while a
+sync call is stalled they return the last fully persisted facts within the
+read deadline instead of waiting for the disk, and they never expose a sample,
+layout change or review whose receipt has not gone out. A read issued after a
+successful receipt always reflects that operation. A flush failure poisons
+further writes while reads keep serving the last durable view; reopening the
+directory replays a complete legal operation prefix, so acknowledged
+operations and replayable receipts are never lost or double counted. The
+256 KiB regular-file budget, including across group compaction and reopen, is
+unchanged, and layout operations, two-consumer delivery and acknowledgement,
+repair, investigations and online disk swap keep their existing contracts.
+
+Three environment variables support the acceptance scenario and otherwise
+have no effect: `HISTOGRAM_SYNC_DELAY_MS` adds a fixed delay to every durable
+sync, `HISTOGRAM_SYNC_GATE` names a file whose presence pauses every sync call,
+and `HISTOGRAM_SYNC_COUNT_FILE` records the number of sync calls performed.
+
+`acceptance_group_commit.py` drives the scenario over real TCP connections:
+a 32-instrument burst whose 32 receipts share at most 12 sync calls under an
+artificial 25 ms sync delay, the last-slot race, reads that stay prompt and
+durable-only while a sync is paused, and a SIGKILL/reopen/resend cycle that
+adds exactly one sample while preserving the review and investigation results.
+
 ## Online disk swap (`--state-anchor`)
 
 Persistent mode accepts an optional `--state-anchor FILE`. The first start
