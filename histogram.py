@@ -24,6 +24,8 @@ MAX_REPAIR_SAMPLES = 4096
 MAX_REPLAY_VALUES = 64
 MAX_RETAIN = 1024
 MAX_PENDING = 128
+# A one-off historical retirement covers at most this many original receipts.
+MAX_RETIRE_SPAN = 32768
 DELIVERY_CONSUMERS = ("archive", "audit")
 INT128_MIN = -(1 << 127)
 INT128_MAX = (1 << 127) - 1
@@ -150,16 +152,60 @@ INITIAL_HISTORY = hashlib.sha256(b"").digest()
 class Repair:
     """State for an in-flight, exact rebucketing of retired samples."""
 
-    def __init__(self, identifier, edges, digest, cutoff, post):
+    def __init__(self, identifier, edges, digest, cutoff, post, skip=None):
         self.id = identifier
         self.edges = edges
         self.digest = digest
         self.cutoff = cutoff
         self.post = post
+        # After a successful retirement, ``skip`` is the inclusive original
+        # id interval removed from the history the archive now replays.
+        self.skip = skip
         self.progress = 0
         self.replay = INITIAL_HISTORY
         self.counts = [0] * (len(edges) + 1)
         self.new_samples = 0
+
+    def next_position(self):
+        """Original id expected by the next ``repair_feed`` batch."""
+        if self.skip is not None and self.progress == self.skip[0] - 1:
+            return self.skip[1] + 1
+        return self.progress + 1
+
+
+class Retire:
+    """State for an in-flight, one-off cancellation of a historical segment.
+
+    The operator replays the original archive for every id up to the begin
+    ``cutoff``, including the segment being retired.  ``replay`` folds every
+    fed value and must match the service history captured at begin.  The
+    surviving digest is assembled at finish instead: every surviving id up to
+    the then-current expiry point, in id order, so later repairs that replay
+    the survivors reproduce it exactly even when samples expired while the
+    retirement was open.
+    """
+
+    def __init__(self, job, start, end, cutoff, begin_digest, bucket_count):
+        self.job = job
+        self.start = start
+        self.end = end
+        self.cutoff = cutoff
+        self.progress = 0
+        self.replay = INITIAL_HISTORY
+        # Digest of the fed values outside the retired segment (ids up to the
+        # begin cutoff); the mid-retire expiries extend it at finish.
+        self.survivor = INITIAL_HISTORY
+        # Service-side digest of the full expired history at begin time: the
+        # complete archive replay (segment included) must reproduce it.
+        self.begin_digest = begin_digest
+        # Bucket contribution of the retired segment under the current edges.
+        self.segment_counts = [0] * bucket_count
+        # Values that were inside the exact window at begin but have expired
+        # by the time the replay completes; all are surviving ids.
+        self.tail = []
+
+    def in_segment(self, identifier):
+        return self.start <= identifier <= self.end
 
 
 class Histogram:
@@ -180,6 +226,11 @@ class Histogram:
         self.producers = {}
         self.repair = None
         self.next_repair = 1
+        # The single in-flight historical retirement (or None), and the
+        # durable receipt of the one successful retirement allowed per state
+        # directory: {"job", "start", "end", "cutoff"}.
+        self.retire = None
+        self.retire_done = None
 
     def apply(self, request):
         with self.lock:
@@ -261,6 +312,10 @@ class Histogram:
             self.retired[bisect.bisect_right(self.edges, expired)] += 1
             self.history = fold_history(self.history, expired)
             self.expired += 1
+            if self.retire is not None:
+                # Every value leaving the window while a retirement runs has
+                # an id past the begin cutoff and therefore survives it.
+                self.retire.tail.append(expired)
 
         repair = self.repair
         if repair is not None:
@@ -278,6 +333,8 @@ class Histogram:
         return {"edges": self.edges, "counts": counts, "version": self.version}
 
     def plan_replace(self, version, proposed):
+        if self.retire is not None:
+            raise ValueError("retire_busy")
         if type(version) is not int or version != self.version:
             raise ValueError("stale layout version")
         edges = validate_edges(proposed)
@@ -310,6 +367,8 @@ class Histogram:
         return self.repair
 
     def plan_repair_begin(self, request):
+        if self.retire is not None:
+            raise ValueError("retire_busy")
         if self.repair is not None:
             raise ValueError("repair_busy")
         version = request.get("expected_version")
@@ -319,6 +378,8 @@ class Histogram:
         return self.next_repair, edges
 
     def commit_repair_begin(self, identifier, edges):
+        # Pure in-memory mode: the whole expired history is contiguous and
+        # nothing has ever been retired from it.
         self.next_repair = identifier + 1
         self.repair = Repair(
             identifier,
@@ -342,15 +403,23 @@ class Histogram:
                 or not 1 <= len(values) <= MAX_REPLAY_VALUES
                 or any(type(value) is not int for value in values)):
             raise ValueError("invalid_replay")
-        if start != repair.progress + 1:
+        expected = repair.next_position()
+        if start != expected:
+            # Covers gaps, jumping ahead, replaying an already fed position
+            # and (after a retirement) touching a cancelled id.
             raise ValueError("offset")
-        if start + len(values) - 1 > repair.cutoff:
+        last = start + len(values) - 1
+        if last > repair.cutoff:
             raise ValueError("offset")
+        if repair.skip is not None:
+            # A single batch must stay within one continuous un-retired run.
+            if start <= repair.skip[1] and last >= repair.skip[0]:
+                raise ValueError("offset")
         for value in values:
             repair.replay = fold_history(repair.replay, value)
             repair.counts[bisect.bisect_right(repair.edges, value)] += 1
-        repair.progress += len(values)
-        return {"next": repair.progress + 1}
+        repair.progress = last
+        return {"next": repair.next_position()}
 
     def plan_repair_finish(self, request):
         repair = self.require_repair(request.get("repair"))
@@ -386,6 +455,152 @@ class Histogram:
         self.repair = None
         return {"cancelled": True}
 
+    # -- one-off historical retirement --------------------------------
+
+    @staticmethod
+    def _require_retire_fields(request, allowed):
+        if set(request) - allowed:
+            raise ValueError("invalid_retire")
+
+    def require_retire(self, job):
+        if type(job) is not int or self.retire is None or job != self.retire.job:
+            raise ValueError("retire_stale")
+        return self.retire
+
+    def plan_retire_begin(self, request, confirmed):
+        """Validate a retirement against the histogram's own preconditions.
+
+        ``confirmed`` is the highest id acknowledged by both delivery
+        consumers; the durable engine is responsible for that part of the
+        double-confirmation requirement.
+        """
+        self._require_retire_fields(request, {"op", "job", "start", "end"})
+        job = request.get("job")
+        start = request.get("start")
+        end = request.get("end")
+        # Field validity is judged before every state-dependent precondition.
+        if (type(job) is not int or not 1 <= job <= INT63_MAX
+                or type(start) is not int or type(end) is not int):
+            raise ValueError("invalid_retire")
+        if start < 1 or end < start or end - start + 1 > MAX_RETIRE_SPAN:
+            raise ValueError("invalid_retire")
+        # A still-open retirement is answered before the one-shot completion
+        # state: the same job replays or conflicts, any other job is busy.
+        if self.retire is not None:
+            active = self.retire
+            if job == active.job:
+                if start == active.start and end == active.end:
+                    return None, {"job": job, "cutoff": active.cutoff}
+                raise ValueError("retire_conflict")
+            raise ValueError("retire_busy")
+        # The single successful retirement is permanent for this directory.
+        # The same job is still judged against its original interval; only a
+        # different job is refused as already done.
+        if self.retire_done is not None:
+            done = self.retire_done
+            if job == done["job"]:
+                if start == done["start"] and end == done["end"]:
+                    return None, {"job": job, "cutoff": done["cutoff"]}
+                raise ValueError("retire_conflict")
+            raise ValueError("retire_done")
+        if self.repair is not None:
+            raise ValueError("retire_busy")
+        # The whole segment must have left the exact retention window and be
+        # double-confirmed, with at least one expired history id on each side:
+        # id start-1 before it and id end+1 after it must both be expired.
+        if not (1 < start and end < self.expired and end < confirmed):
+            raise ValueError("retire_outside")
+        return Retire(job, start, end, self.expired, self.history,
+                      len(self.edges) + 1), None
+
+    def commit_retire_begin(self, retire):
+        self.retire = retire
+
+    def retire_feed(self, request):
+        self._require_retire_fields(request, {"op", "job", "start", "values"})
+        retire = self.require_retire(request.get("job"))
+        start = request.get("start")
+        values = request.get("values")
+        if (type(start) is not int
+                or not isinstance(values, list)
+                or not 1 <= len(values) <= MAX_REPLAY_VALUES
+                or any(type(value) is not int for value in values)):
+            raise ValueError("invalid_retire")
+        if start != retire.progress + 1:
+            raise ValueError("retire_offset")
+        last = start + len(values) - 1
+        if last > retire.cutoff:
+            raise ValueError("retire_offset")
+        segment_counts = [0] * (len(self.edges) + 1)
+        for offset, value in enumerate(values):
+            identifier = start + offset
+            retire.replay = fold_history(retire.replay, value)
+            bucket = bisect.bisect_right(self.edges, value)
+            if retire.in_segment(identifier):
+                segment_counts[bucket] += 1
+            else:
+                retire.survivor = fold_history(retire.survivor, value)
+        for bucket, count in enumerate(segment_counts):
+            retire.segment_counts[bucket] += count
+        retire.progress = last
+        return {"next": retire.progress + 1}
+
+    def plan_retire_finish(self, request):
+        self._require_retire_fields(request, {"op", "job"})
+        job = request.get("job")
+        # A finished retirement replays its original receipt for the same job.
+        if self.retire_done is not None:
+            done = self.retire_done
+            if type(job) is int and job == done["job"]:
+                return None, {
+                    "job": done["job"],
+                    "start": done["start"],
+                    "end": done["end"],
+                }
+            raise ValueError("retire_stale")
+        retire = self.require_retire_live()
+        if type(job) is not int or job != retire.job:
+            raise ValueError("retire_stale")
+        if retire.progress != retire.cutoff:
+            raise ValueError("retire_incomplete")
+        # The complete archive replay (the retired segment included) must
+        # reproduce the history digest captured at begin.  Values that left
+        # the exact window while the retirement was open are service-side
+        # expiries past the cutoff and simply extend the surviving digest.
+        if retire.replay != retire.begin_digest:
+            self.retire = None
+            raise ValueError("history_mismatch")
+        record = {
+            "job": retire.job,
+            "start": retire.start,
+            "end": retire.end,
+            "cutoff": retire.cutoff,
+        }
+        return retire, record
+
+    def final_survivor_digest(self, retire):
+        """Digest of every surviving expired id, in original id order.
+
+        The fed survivors reach the begin cutoff; values that left the exact
+        window while the retirement was open follow immediately, so the result
+        is exactly what a later archive replay of the surviving ids produces.
+        """
+        digest = retire.survivor
+        for value in retire.tail:
+            digest = fold_history(digest, value)
+        return digest
+
+    def require_retire_live(self):
+        if self.retire is None:
+            raise ValueError("retire_stale")
+        return self.retire
+
+    def retire_cancel(self, request):
+        self._require_retire_fields(request, {"op", "job"})
+        retire = self.require_retire(request.get("job"))
+        self.retire = None
+        return {"cancelled": True}
+
     # -- durable state (de)serialisation ------------------------------
 
     def capture(self):
@@ -402,6 +617,10 @@ class Histogram:
                 for producer, record in self.producers.items()
             },
             "next_repair": self.next_repair,
+            "retire_done": (
+                None if self.retire_done is None
+                else dict(self.retire_done)
+            ),
         }
 
     @classmethod
@@ -420,8 +639,11 @@ class Histogram:
         }
         self.next_repair = data["next_repair"]
         self.lock = threading.Lock()
-        # In-flight repairs never survive a restart.
+        # In-flight repairs and retirements never survive a restart.
         self.repair = None
+        self.retire = None
+        done = data.get("retire_done")
+        self.retire_done = None if done is None else dict(done)
         return self
 
 
@@ -607,6 +829,22 @@ def _apply_record(state, record):
     elif kind == "repair_id":
         state.histogram.next_repair = max(
             state.histogram.next_repair, record["id"] + 1)
+    elif kind == "retire":
+        histogram = state.histogram
+        # At most one retirement may ever land in a state directory.
+        if histogram.retire_done is not None:
+            raise ValueError("corrupt state directory")
+        for bucket, count in enumerate(record["segment_counts"]):
+            histogram.retired[bucket] -= count
+        histogram.expired -= (record["end"] - record["start"] + 1)
+        histogram.history = bytes.fromhex(record["history"])
+        histogram.retire_done = {
+            "job": record["job"],
+            "start": record["start"],
+            "end": record["end"],
+            "cutoff": record["cutoff"],
+        }
+        histogram.retire = None
     elif kind == "move_stage":
         state.next_move = max(state.next_move, record["move"] + 1)
         state.stage = record["stage"]
@@ -1395,6 +1633,14 @@ class PersistentEngine:
                 result = self._repair_finish(request)
             elif operation == "repair_cancel":
                 return self.histogram.repair_cancel(request)
+            elif operation == "retire_begin":
+                return self._retire_begin(request)
+            elif operation == "retire_feed":
+                return self.histogram.retire_feed(request)
+            elif operation == "retire_finish":
+                result = self._retire_finish(request)
+            elif operation == "retire_cancel":
+                return self.histogram.retire_cancel(request)
             else:
                 raise ValueError("unknown operation")
         # Group mode: the handler enqueued a record while holding the lock.
@@ -1624,18 +1870,38 @@ class PersistentEngine:
         identifier, edges = self.histogram.plan_repair_begin(request)
         require_edges_int128(edges)
         record = {"t": "repair_id", "id": identifier}
+        # The in-memory Repair is created first so the receipt can read its
+        # cutoff; applying the durable record only bumps next_repair and can
+        # never clear a Repair that did not exist when this one began.
+        self._commit_repair_begin(identifier, edges)
+        receipt = self._repair_receipt(identifier)
         if not self.group_commit:
             self._persist(record)
-            self.histogram.commit_repair_begin(identifier, edges)
-            return {"repair": identifier, "cutoff": self.histogram.expired}
+            return receipt
         entry = self._persist(record)
-        receipt = {"repair": identifier, "cutoff": self.histogram.expired}
-        pending = _Pending(entry, receipt)
-        # The repair object is in-memory only; start it now so a repair_feed
-        # on the same connection can follow.  Its durability only requires the
-        # repair_id record already enqueued.
-        self.histogram.commit_repair_begin(identifier, edges)
-        return pending
+        return _Pending(entry, receipt)
+
+    def _commit_repair_begin(self, identifier, edges):
+        histogram = self.histogram
+        done = histogram.retire_done
+        skip = None if done is None else (done["start"], done["end"])
+        histogram.next_repair = identifier + 1
+        # The cutoff stays the original id of the last sample that has left
+        # the exact window; after a retirement the expired counter counts only
+        # the surviving values, so the skipped span is added back.
+        cutoff = histogram.expired
+        if skip is not None:
+            cutoff += skip[1] - skip[0] + 1
+        histogram.repair = Repair(
+            identifier, edges, histogram.history, cutoff,
+            list(histogram.recent), skip=skip)
+
+    def _repair_receipt(self, identifier):
+        repair = self.histogram.repair
+        receipt = {"repair": identifier, "cutoff": repair.cutoff}
+        if repair.skip is not None:
+            receipt["skip"] = [repair.skip[0], repair.skip[1]]
+        return receipt
 
     def _repair_finish(self, request):
         edges, counts, version = self.histogram.plan_repair_finish(request)
@@ -1647,6 +1913,46 @@ class PersistentEngine:
             return self.histogram.snapshot()
         entry = self._persist(record)
         return _Pending(entry, self.histogram.snapshot())
+
+    # -- one-off historical retirement ---------------------------------
+
+    def _retire_begin(self, request):
+        # Begin is an in-memory admission only: an unfinished retirement is
+        # void on restart and can be re-applied for afterwards.
+        confirmed = min(each["conf"] for each in self.consumers.values())
+        retire, replay = self.histogram.plan_retire_begin(request, confirmed)
+        if replay is not None:
+            return replay
+        self.histogram.commit_retire_begin(retire)
+        return {"job": retire.job, "cutoff": retire.cutoff}
+
+    def _retire_finish(self, request):
+        retire, receipt_data = self.histogram.plan_retire_finish(request)
+        if retire is None:
+            # Idempotent replay of the already persisted retirement receipt.
+            return receipt_data
+        survivor = self.histogram.final_survivor_digest(retire)
+        record = {
+            "t": "retire",
+            "job": receipt_data["job"],
+            "start": receipt_data["start"],
+            "end": receipt_data["end"],
+            "cutoff": receipt_data["cutoff"],
+            "segment_counts": list(retire.segment_counts),
+            "history": survivor.hex(),
+        }
+        receipt = {
+            "job": receipt_data["job"],
+            "start": receipt_data["start"],
+            "end": receipt_data["end"],
+        }
+        if not self.group_commit:
+            self._persist(record)
+            return receipt
+        # The eager commit inside _persist applies the same record to the live
+        # histogram; the receipt only reaches the client once it has flushed.
+        entry = self._persist(record)
+        return _Pending(entry, receipt)
 
     # -- online disk swap ---------------------------------------------
 
@@ -1862,9 +2168,10 @@ class PersistentEngine:
 
         self.stage = None
         self.last_commit = {"move": commit["move"], "end": commit["end"]}
-        # A successful handover invalidates in-flight repairs; published
-        # layout changes are already part of the handoff snapshot.
+        # A successful handover invalidates in-flight repairs and retirements;
+        # published layout changes are already part of the handoff snapshot.
         self.histogram.repair = None
+        self.histogram.retire = None
         try:
             if os.path.exists(stage["manifest"]):
                 os.unlink(stage["manifest"])

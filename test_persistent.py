@@ -1,5 +1,6 @@
 """Unit tests for the durable (``--state-dir``) histogram service."""
 
+import bisect
 import json
 import os
 import shutil
@@ -1440,6 +1441,482 @@ class GroupCommitTests(PersistentCase):
         with self.assertRaises(OSError):
             engine.apply({"op": "sample", "value": 3})
         engine.close()
+
+
+class RetireTests(PersistentCase):
+    """One-off cancellation of a double-confirmed historical segment."""
+
+    def engine(self, edges=(10, 20), retain=4):
+        return PersistentEngine(self.dir, list(edges), retain)
+
+    def reopen(self, edges=(999,), retain=999):
+        return PersistentEngine(self.dir, list(edges), retain)
+
+    def fill(self, engine, count):
+        """Sample ``count`` values and double-confirm ids 1..count-1."""
+        for identifier in range(1, count + 1):
+            self.assertEqual(
+                call(engine, "sample", value=identifier), {"version": 1})
+        confirmed = count - engine.histogram.retain
+        for consumer in ("archive", "audit"):
+            self.assertEqual(
+                call(engine, "claim", consumer=consumer, limit=confirmed)["end"],
+                confirmed)
+            self.assertEqual(
+                call(engine, "ack", consumer=consumer, end=confirmed),
+                {"ack": confirmed})
+        return confirmed
+
+    def feed_retire(self, engine, job, cutoff, archive, batch=64):
+        position = 1
+        while position <= cutoff:
+            stop = min(position + batch - 1, cutoff)
+            answer = call(engine, "retire_feed", job=job, start=position,
+                          values=[archive[i] for i in range(position, stop + 1)])
+            self.assertEqual(answer, {"next": stop + 1}, answer)
+            position = stop + 1
+
+    def feed_repair(self, engine, repair, cutoff, archive, skip=None, batch=64):
+        position = 1
+        while position <= cutoff:
+            if skip is not None and position == skip[0]:
+                position = skip[1] + 1
+                continue
+            stop = min(position + batch - 1, cutoff)
+            if skip is not None and position <= skip[0] and stop >= skip[0]:
+                stop = skip[0] - 1
+            values = [archive[i] for i in range(position, stop + 1)]
+            self.assertTrue(values)
+            answer = call(engine, "repair_feed", repair=repair,
+                          start=position, values=values)
+            expected_next = (skip[1] + 1 if skip is not None and stop == skip[0] - 1
+                             else stop + 1)
+            self.assertEqual(answer, {"next": expected_next}, answer)
+            position = stop + 1
+
+    def test_retire_outside_preconditions(self):
+        engine = self.engine()
+        self.fill(engine, 12)  # ids 1..8 expired and double-confirmed
+        # History must exist on both sides of the segment.
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=1, start=1, end=3),
+            "retire_outside")
+        # The end must have left the exact window.
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=1, start=7, end=10),
+            "retire_outside")
+        # Not yet double-confirmed (audit and archive both stop at 8).
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=1, start=8, end=8),
+            "retire_outside")
+
+    def test_segment_ending_at_last_expired_id_is_outside(self):
+        # Even when the confirmation watermark runs ahead of the expiry point,
+        # an expired id must still exist after the segment's end.
+        engine = self.engine()
+        self.fill(engine, 12)  # 8 expired, both consumers confirm through 8
+        for identifier in (13, 14):
+            call(engine, "sample", value=identifier)
+        for consumer in ("archive", "audit"):
+            call(engine, "claim", consumer=consumer, limit=6)
+            call(engine, "ack", consumer=consumer, end=14)
+        self.assertEqual(engine.histogram.expired, 10)
+        confirmed = min(each["conf"] for each in engine.consumers.values())
+        self.assertGreaterEqual(confirmed, 14)
+        # id 10 is the last expired id, so nothing expired follows it.
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=1, start=9, end=10),
+            "retire_outside")
+        # Ending one earlier leaves id 10 as the required trailing history.
+        self.assertEqual(
+            call(engine, "retire_begin", job=1, start=2, end=9)["cutoff"],
+            10)
+
+    def test_invalid_retire_fields(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        for bad in (dict(), dict(job=0, start=3, end=5),
+                    dict(job="1", start=3, end=5),
+                    dict(job=1, start=0, end=5),
+                    dict(job=1, start=6, end=5),
+                    dict(job=1, start=3, end=5, stray=1),
+                    dict(job=2 ** 63, start=3, end=5)):
+            self.assertEqual(
+                error_of(engine, "retire_begin", **bad), "invalid_retire", bad)
+        # The 32768-entry span cap is a field rule judged on its own.
+        fresh = PersistentEngine(os.path.join(self.root, "fresh"),
+                                 [10, 20], 4)
+        # A span of 32769 entries is malformed even with no history at all.
+        self.assertEqual(
+            error_of(fresh, "retire_begin", job=1, start=100, end=32868),
+            "invalid_retire")
+        # A span of exactly 32768 is well-formed and then fails the window.
+        self.assertEqual(
+            error_of(fresh, "retire_begin", job=1, start=100, end=32867),
+            "retire_outside")
+        fresh.close()
+
+    def test_inflight_resend_conflict_busy_and_gates(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        begun = call(engine, "retire_begin", job=7, start=3, end=5)
+        self.assertEqual(begun, {"job": 7, "cutoff": 8})
+        # Same job and interval replays the original admission.
+        self.assertEqual(call(engine, "retire_begin", job=7, start=3, end=5),
+                         begun)
+        # Same job, different interval conflicts.
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=7, start=3, end=6),
+            "retire_conflict")
+        # Any other job is busy.
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=8, start=3, end=5),
+            "retire_busy")
+        # Layout work is refused while the retirement runs.
+        self.assertEqual(
+            error_of(engine, "replace", expected_version=1, edges=[10]),
+            "retire_busy")
+        self.assertEqual(
+            error_of(engine, "repair_begin", expected_version=1, edges=[10]),
+            "retire_busy")
+        # Sampling, reads and both delivery consumers keep working.
+        before = call(engine, "snapshot")
+        self.assertEqual(call(engine, "sample", value=13), {"version": 1})
+        self.assertEqual(
+            call(engine, "claim", consumer="archive", limit=4)["end"], 12)
+        self.assertEqual(
+            call(engine, "claim", consumer="audit", limit=4)["end"], 12)
+        self.assertNotEqual(call(engine, "snapshot"), before)
+
+    def test_feed_offsets_and_invalid_fields_do_not_advance(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=8, start=1, values=[1]),
+            "retire_stale")
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=2, values=[2]),
+            "retire_offset")
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=1, values=[]),
+            "invalid_retire")
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=1,
+                     values=[1] * 65),
+            "invalid_retire")
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=1, values=[True]),
+            "invalid_retire")
+        # A batch crossing the cutoff is refused.
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=8, values=[8, 9]),
+            "retire_offset")
+        self.assertEqual(
+            call(engine, "retire_feed", job=7, start=1, values=[1, 2]),
+            {"next": 3})
+        # Replaying the covered positions fails without advancing.
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=1, values=[1]),
+            "retire_offset")
+        self.assertEqual(
+            call(engine, "retire_feed", job=7, start=3, values=[3, 4, 5, 6, 7, 8]),
+            {"next": 9})
+
+    def test_cancel_ends_job_and_leaves_snapshot_untouched(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        before = call(engine, "snapshot")
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        call(engine, "retire_feed", job=7, start=1, values=[1, 2])
+        self.assertEqual(call(engine, "retire_cancel", job=7),
+                         {"cancelled": True})
+        self.assertEqual(call(engine, "snapshot"), before)
+        self.assertEqual(
+            error_of(engine, "retire_cancel", job=7), "retire_stale")
+        self.assertEqual(
+            error_of(engine, "retire_finish", job=7), "retire_stale")
+        # A cancelled retirement frees the one-shot slot.
+        self.assertEqual(
+            call(engine, "retire_begin", job=8, start=3, end=5)["cutoff"], 8)
+
+    def test_incomplete_is_resumable_and_mismatch_ends_the_job(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        call(engine, "retire_feed", job=7, start=1, values=list(range(1, 5)))
+        self.assertEqual(
+            error_of(engine, "retire_finish", job=7), "retire_incomplete")
+        # The job stays open and the remaining values can still be supplied.
+        call(engine, "retire_feed", job=7, start=5,
+             values=[5, 6, 7, 8])
+        before = call(engine, "snapshot")
+        self.assertEqual(
+            call(engine, "retire_finish", job=7),
+            {"job": 7, "start": 3, "end": 5})
+        self.assertNotEqual(call(engine, "snapshot"), before)
+
+        # A wrong value anywhere in the archive ends the job even when the
+        # retired segment's own bucket totals would still line up.
+        other_dir = os.path.join(self.root, "state-other")
+        other = PersistentEngine(other_dir, [10, 20], 4)
+        for identifier in range(1, 13):
+            call(other, "sample", value=identifier)
+        for consumer in ("archive", "audit"):
+            call(other, "claim", consumer=consumer, limit=8)
+            call(other, "ack", consumer=consumer, end=8)
+        other_before = call(other, "snapshot")
+        call(other, "retire_begin", job=9, start=3, end=5)
+        wrong = [1, 2, 999, 4, 5, 6, 7, 8]
+        call(other, "retire_feed", job=9, start=1, values=wrong)
+        self.assertEqual(
+            error_of(other, "retire_finish", job=9), "history_mismatch")
+        self.assertEqual(call(other, "snapshot"), other_before)
+        self.assertEqual(
+            error_of(other, "retire_cancel", job=9), "retire_stale")
+        # The failed job does not consume the single successful retirement.
+        self.assertNotIn(
+            "error", call(other, "retire_begin", job=10, start=3, end=5))
+        other.close()
+        engine.close()
+
+    def test_successful_retire_persists_and_repays_receipts(self):
+        engine = self.engine()
+        archive = {i: i for i in range(1, 13)}
+        self.fill(engine, 12)
+        before = call(engine, "snapshot")
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        self.feed_retire(engine, 7, 8, archive)
+        receipt = call(engine, "retire_finish", job=7)
+        self.assertEqual(receipt, {"job": 7, "start": 3, "end": 5})
+        # The segment (ids 3,4,5 -> all bucket 0) is gone; version unchanged.
+        after = call(engine, "snapshot")
+        self.assertEqual(after["version"], before["version"])
+        self.assertEqual(after["edges"], before["edges"])
+        self.assertEqual(after["counts"],
+                         [before["counts"][0] - 3] + before["counts"][1:])
+        # Idempotent receipts and the one-shot completion rules.
+        self.assertEqual(call(engine, "retire_finish", job=7), receipt)
+        self.assertEqual(
+            call(engine, "retire_begin", job=7, start=3, end=5),
+            {"job": 7, "cutoff": 8})
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=7, start=3, end=6),
+            "retire_conflict")
+        self.assertEqual(
+            error_of(engine, "retire_begin", job=8, start=2, end=2),
+            "retire_done")
+        # Feed and cancel against the completed job are stale.
+        self.assertEqual(
+            error_of(engine, "retire_feed", job=7, start=1, values=[1]),
+            "retire_stale")
+        self.assertEqual(
+            error_of(engine, "retire_cancel", job=7), "retire_stale")
+        # A finish for an unknown job after completion is stale too.
+        self.assertEqual(
+            error_of(engine, "retire_finish", job=8), "retire_stale")
+        self.assert_budget(engine)
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(call(reopened, "snapshot"), after)
+        self.assertEqual(reopened.histogram.retire_done,
+                         {"job": 7, "start": 3, "end": 5, "cutoff": 8})
+        self.assertEqual(
+            call(reopened, "retire_begin", job=7, start=3, end=5),
+            {"job": 7, "cutoff": 8})
+        self.assertEqual(
+            error_of(reopened, "retire_begin", job=8, start=2, end=2),
+            "retire_done")
+        reopened.close()
+
+    def test_segment_spanning_several_buckets_is_deducted_per_bucket(self):
+        engine = self.engine(edges=[10, 20], retain=2)
+        # Values chosen so the expired ids 2..5 land in different buckets.
+        sequence = [1, 5, 15, 25, 30, 6, 7, 8]   # ids 1..8
+        for value in sequence:
+            call(engine, "sample", value=value)
+        for consumer in ("archive", "audit"):
+            call(engine, "claim", consumer=consumer, limit=6)
+            call(engine, "ack", consumer=consumer, end=6)
+        self.assertEqual(engine.histogram.expired, 6)
+        before = call(engine, "snapshot")
+        # Retire ids 2..5, covering one value per old bucket.
+        call(engine, "retire_begin", job=3, start=2, end=5)
+        call(engine, "retire_feed", job=3, start=1, values=sequence[:6])
+        receipt = call(engine, "retire_finish", job=3)
+        self.assertEqual(receipt, {"job": 3, "start": 2, "end": 5})
+        after = call(engine, "snapshot")
+        segment = [5, 15, 25, 30]               # ids 2,3,4,5
+        removed = [0, 0, 0]
+        for value in segment:
+            removed[bisect.bisect_right([10, 20], value)] += 1
+        self.assertEqual(after["counts"],
+                         [c - r for c, r in zip(before["counts"], removed)])
+        # The surviving ids 1 and 6 (values 1 and 6) remain counted.
+        self.assertEqual(sum(after["counts"]),
+                         sum(before["counts"]) - 4)
+        engine.close()
+
+    def test_inflight_repair_blocks_retire_begin(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        begun = call(engine, "repair_begin", expected_version=1, edges=[5, 20])
+        self.assertNotIn("error", begun)
+        try:
+            self.assertEqual(
+                error_of(engine, "retire_begin", job=1, start=3, end=5),
+                "retire_busy")
+            # Feed and finish on an unknown job are also stale.
+            self.assertEqual(
+                error_of(engine, "retire_feed", job=9, start=1, values=[1]),
+                "retire_stale")
+            self.assertEqual(
+                error_of(engine, "retire_cancel", job=9), "retire_stale")
+        finally:
+            self.assertEqual(
+                call(engine, "repair_cancel", repair=begun["repair"]),
+                {"cancelled": True})
+        # Once the repair is gone the retirement is admissible.
+        self.assertEqual(
+            call(engine, "retire_begin", job=1, start=3, end=5)["cutoff"], 8)
+
+    def test_inflight_retirement_is_abandoned_by_a_restart(self):
+        engine = self.engine()
+        self.fill(engine, 12)
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        call(engine, "retire_feed", job=7, start=1, values=[1, 2])
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertIsNone(reopened.histogram.retire)
+        self.assertIsNone(reopened.histogram.retire_done)
+        self.assertEqual(
+            error_of(reopened, "retire_feed", job=7, start=1, values=[1]),
+            "retire_stale")
+        # The unfinished replay is void and the job can be re-applied for.
+        self.assertEqual(
+            call(reopened, "retire_begin", job=7, start=3, end=5),
+            {"job": 7, "cutoff": 8})
+
+    def test_repair_after_retire_skips_the_cancelled_interval(self):
+        engine = self.engine()
+        archive = {i: i for i in range(1, 13)}
+        self.fill(engine, 12)
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        self.feed_retire(engine, 7, 8, archive)
+        call(engine, "retire_finish", job=7)
+
+        begun = call(engine, "repair_begin", expected_version=1,
+                     edges=[5, 20])
+        self.assertEqual(begun["skip"], [3, 5])
+        # The cutoff is still the original last expired receipt number.
+        self.assertEqual(begun["cutoff"], 8)
+        repair = begun["repair"]
+        # Touching a cancelled id or straddling the gap is an offset.
+        self.assertEqual(
+            error_of(engine, "repair_feed", repair=repair, start=3,
+                     values=[3]),
+            "offset")
+        self.assertEqual(
+            error_of(engine, "repair_feed", repair=repair, start=1,
+                     values=[1, 2, 6]),
+            "offset")
+        self.feed_repair(engine, repair, 8, archive, skip=(3, 5))
+        snapshot = call(engine, "repair_finish", repair=repair)
+        survivors = [1, 2] + list(range(6, 13))
+        counts = [0, 0, 0]
+        for value in survivors:
+            counts[0 if value <= 5 else (1 if value <= 20 else 2)] += 1
+        self.assertEqual(snapshot["version"], 2)
+        self.assertEqual(snapshot["counts"], counts)
+        # New samples after the repair are counted normally.
+        self.assertEqual(call(engine, "sample", value=99), {"version": 2})
+        self.assertEqual(call(engine, "snapshot")["counts"][2], 1)
+
+    def test_repair_history_mismatch_after_retire(self):
+        engine = self.engine()
+        archive = {i: i for i in range(1, 13)}
+        self.fill(engine, 12)
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        self.feed_retire(engine, 7, 8, archive)
+        call(engine, "retire_finish", job=7)
+        begun = call(engine, "repair_begin", expected_version=1,
+                     edges=[5, 20])
+        repair = begun["repair"]
+        call(engine, "repair_feed", repair=repair, start=1, values=[1, 2])
+        # id 8 is a surviving value; feed it wrongly.
+        call(engine, "repair_feed", repair=repair, start=6,
+             values=[6, 7, 99])
+        self.assertEqual(
+            error_of(engine, "repair_finish", repair=repair),
+            "history_mismatch")
+        self.assertIsNone(engine.histogram.repair)
+
+    def test_retirement_mid_run_absorbs_later_expiries(self):
+        # Values leave the exact window while the retirement is open: they
+        # extend the surviving digest and must still validate.
+        engine = self.engine(retain=2)
+        archive = {}
+        for identifier in range(1, 9):
+            archive[identifier] = identifier
+            call(engine, "sample", value=identifier)
+        for consumer in ("archive", "audit"):
+            call(engine, "claim", consumer=consumer, limit=6)
+            call(engine, "ack", consumer=consumer, end=6)
+        self.assertEqual(engine.histogram.expired, 6)
+        call(engine, "retire_begin", job=3, start=2, end=3)
+        # Two more samples push ids 7 and 8 out of the two-slot window.
+        call(engine, "sample", value=9)
+        call(engine, "sample", value=10)
+        self.assertEqual(engine.histogram.retire.tail, [7, 8])
+        call(engine, "retire_feed", job=3, start=1,
+             values=[1, 2, 3, 4, 5, 6])
+        receipt = call(engine, "retire_finish", job=3)
+        self.assertEqual(receipt, {"job": 3, "start": 2, "end": 3})
+        self.assertEqual(engine.histogram.expired, 6)  # 8 expired minus 2
+        # The surviving digest still supports an exact repair.
+        begun = call(engine, "repair_begin", expected_version=1, edges=[5])
+        self.assertEqual(begun["skip"], [2, 3])
+        self.assertEqual(begun["cutoff"], 8)
+        call(engine, "repair_feed", repair=begun["repair"], start=1,
+             values=[1])
+        call(engine, "repair_feed", repair=begun["repair"], start=4,
+             values=[4, 5, 6, 7, 8])
+        self.assertEqual(
+            call(engine, "repair_finish", repair=begun["repair"])["version"],
+            2)
+
+
+class GroupCommitRetireTests(RetireTests):
+    """The same retirement contract exercised under group commit."""
+
+    def engine(self, edges=(10, 20), retain=4):
+        return PersistentEngine(self.dir, list(edges), retain,
+                                group_commit=True)
+
+    def reopen(self, edges=(999,), retain=999):
+        return PersistentEngine(self.dir, list(edges), retain,
+                                group_commit=True)
+
+    def test_group_flush_publishes_retirement_to_the_durable_view(self):
+        engine = self.engine()
+        archive = {i: i for i in range(1, 13)}
+        self.fill(engine, 12)
+        before = call(engine, "snapshot")
+        call(engine, "retire_begin", job=7, start=3, end=5)
+        self.feed_retire(engine, 7, 8, archive)
+        receipt = call(engine, "retire_finish", job=7)
+        self.assertEqual(receipt, {"job": 7, "start": 3, "end": 5})
+        # Reads come straight from the durable view and already reflect it.
+        after = call(engine, "snapshot")
+        self.assertEqual(after["counts"],
+                         [before["counts"][0] - 3] + before["counts"][1:])
+        engine.close()
+        reopened = self.reopen()
+        self.assertEqual(call(reopened, "snapshot"), after)
+        self.assertEqual(reopened.histogram.retire_done["job"], 7)
+        reopened.close()
 
 
 if __name__ == "__main__":

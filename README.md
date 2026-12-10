@@ -264,3 +264,56 @@ two overlapping investigations, an exclusion decided before they open,
 staged audit confirmations, pagination after a SIGKILL with the original
 intervals expired and the log compacted, and the delivery-capacity and
 archive/histogram invariants.
+
+## One-off historical retirement
+
+When an instrument incident produces a contiguous run of samples that both
+`archive` and `audit` have confirmed and which has already left the exact
+retention window, an operator can cancel that history once per state
+directory.  Retirement keeps the layout version and every sample receipt
+number; only the cancelled segment leaves the snapshots and the retained
+history digest.
+
+* `retire_begin` takes a caller-provided positive 63-bit `job`, plus the
+  inclusive original receipt interval `start`/`end` (at most 32768 entries).
+  The segment must be double-confirmed and fully out of the exact window,
+  with expired history still present on both sides, otherwise it reports
+  `retire_outside`.  It returns `{"job", "cutoff"}`, where `cutoff` is the
+  last number that has left the window.  Re-sending the same `job` with the
+  same interval replays the admission; the same `job` with another interval
+  reports `retire_conflict`; another `job` reports `retire_busy`, as does an
+  existing in-flight repair.  While a retirement is open `replace` and
+  `repair_begin` report `retire_busy`; sampling, reads and both consumers'
+  claim/ack flow keep working.  Malformed fields report `invalid_retire`.
+* `retire_feed` takes `job`, `start` and 1–64 `values`, submitting the
+  original archive for every number from 1 to the `cutoff`, the segment
+  included, in order.  It returns `{"next"}`; a gap, a replayed position or
+  an overrun reports `retire_offset` without advancing.
+* `retire_finish` reports `retire_incomplete` until every position is
+  supplied (the job stays resumable).  An archive whose values or order
+  differ from the service's own history reports `history_mismatch` and ends
+  the retirement, even when the cancelled segment's bucket totals match;
+  failures and `retire_cancel` never change a snapshot.  A successful finish
+  returns `{"job", "start", "end"}` and is persisted together with its
+  receipt: re-sending `retire_finish` replays that receipt, re-sending
+  `retire_begin` for the same `job` is still judged against the original
+  interval, and any other `job` reports `retire_done`.  An unfinished
+  retirement is abandoned on restart and can be re-applied for.
+
+After a successful retirement the archivist can delete the segment's
+original values; the remaining history still supports exact rebucketing and
+still reveals misrecorded originals.  A later `repair_begin` returns the same
+receipt plus `skip: [start, end]`, and its `cutoff` stays the original
+receipt numbering.  `repair_feed` still submits originals up to that cutoff,
+but each batch covers only continuous un-retired numbers; `next` jumps over
+the cancelled interval.  Missing positions report `incomplete`, while
+crossing other numbers or submitting a cancelled id reports `offset`.
+
+`acceptance_retire.py` drives the whole lifecycle over real TCP connections
+in both durable modes: a same-bucket misrecording that fails the retirement,
+a 4608-sample burst over 32 sampling and two consumer connections while the
+final archive batch is held back (completed and double-confirmed within 25
+seconds under `--group-commit`), a SIGKILL/reopen receipt check, then
+repairing from the pruned archive while same-bucket misrecordings on both
+sides of the cancelled interval are both rejected.
+
