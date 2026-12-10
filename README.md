@@ -168,3 +168,54 @@ connections: a paused preview while the original connections keep serving,
 an independent reopen of a frozen preview copy, a rejected corrupted
 preparation, SIGKILLs on both sides of a handover, and retiring the old disk
 before confirming the surviving connections and a fresh anchor-based reopen.
+
+## Audit review and diagnostic investigations
+
+The auditor can mark individual samples of its current batch as instrument
+defects while confirming it: `ack` with `consumer: "audit"` accepts an
+optional `exclude` list of sample ids from the batch being acknowledged
+(absent means empty). Excluded samples still count as delivered — the
+archive, `snapshot` and layout operations keep handling their original
+values — they are only hidden from diagnosis. A malformed list, duplicates
+or ids outside the batch (or, when resending, outside the most recent
+receipt's batch) report `invalid_review` and never advance the
+confirmation. Re-sending the latest successful acknowledgement with the
+same exclusion set replays its receipt, with a changed set reports
+`review_conflict`, and neither disturbs later batches; acknowledgements
+with no matching batch or receipt still report `bad_ack`. Samples
+confirmed before this feature existed count as passed.
+
+A diagnostician pins a segment of raw values by sample id while sampling
+continues:
+
+* `case_open` takes `case` (a caller-provided positive 63-bit integer that
+  must exceed every previously opened case id), `start` and `end` — an
+  inclusive sample-id interval of at most 512 entries that must still lie
+  inside the exact retention window (`case_outside` otherwise; values
+  pinned by other investigations do not count). At most two investigations
+  stay open (`case_full`). Re-sending an open id with the same interval
+  replays `{"case": …}`, a different interval reports `case_conflict`,
+  and closed or outdated ids report `case_stale`.
+* `case_read` takes `case`, `after` (from `start - 1` to `end`) and
+  `limit` (1–64). Until the auditor has confirmed every sample of the
+  interval the whole read reports `case_unreviewed`. Afterwards it returns
+  `{"items": …, "end": …}` paging the interval in id order: passed samples
+  as `{"id", "value"}`, excluded ones as `{"id", "excluded": true}`; an
+  exhausted page is empty with `end` equal to the interval end.
+* `case_close` takes `case`, returns `{"closed": true}` and frees the
+  slot. Reading or closing an unknown or closed investigation reports
+  `case_stale`; other malformed investigation parameters report
+  `invalid_case`.
+
+Opened investigations, closes and review decisions are fsynced before
+their receipts and survive SIGKILL. An open investigation keeps its
+interval's values readable while the exact window scrolls, both consumers
+confirm and the log is compacted, and it never consumes any of the 128
+delivery slots. The 256 KiB regular-file budget of the state directory is
+unchanged.
+
+`acceptance_cases.py` drives the full scenario over real TCP connections:
+two overlapping investigations, an exclusion decided before they open,
+staged audit confirmations, pagination after a SIGKILL with the original
+intervals expired and the log compacted, and the delivery-capacity and
+archive/histogram invariants.

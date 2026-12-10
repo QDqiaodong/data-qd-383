@@ -28,13 +28,24 @@ DELIVERY_CONSUMERS = ("archive", "audit")
 INT128_MIN = -(1 << 127)
 INT128_MAX = (1 << 127) - 1
 
+# Diagnostic investigations: caller-provided case ids are positive 63-bit
+# integers, at most two investigations stay open at once and each covers an
+# inclusive sample-id interval of at most 512 entries.
+INT63_MAX = (1 << 63) - 1
+MAX_CASES = 2
+MAX_CASE_SPAN = 512
+MAX_CASE_READ = 64
+
 # On-disk budget for every regular file inside a state directory.  The active
 # WAL is compacted once it reaches WAL_COMPACT_SIZE; during compaction the old
 # log and the snapshot temporary file coexist, so compact size plus the worst
-# plausible snapshot size must stay below STATE_BUDGET.
+# plausible snapshot size must stay below STATE_BUDGET.  The worst snapshot
+# holds the full exact window (1024 retained values), the 128-slot delivery
+# backlog, two 512-sample investigations and the review exclusions covering
+# the window plus both investigations.
 STATE_BUDGET = 256 * 1024
-WAL_COMPACT_SIZE = 160 * 1024
-SNAPSHOT_BUDGET = 96 * 1024
+WAL_COMPACT_SIZE = 132 * 1024
+SNAPSHOT_BUDGET = 124 * 1024
 
 WAL_NAME = "wal.log"
 TMP_NAME = "wal.tmp"
@@ -443,6 +454,12 @@ class PersistentEngine:
                     name: {"conf": 0, "last_ack": None, "batch": None}
                     for name in DELIVERY_CONSUMERS
                 }
+                # Diagnostic state: open investigations (case id -> interval
+                # plus its pinned values), the largest case id ever opened
+                # and the audit exclusions still observable by some case.
+                self.cases = {}
+                self.max_case = 0
+                self.excluded = set()
                 self._write_bootstrap()
             elif names == {WAL_NAME}:
                 self._load()
@@ -601,11 +618,24 @@ class PersistentEngine:
             "consumers": {
                 name: {
                     "conf": state["conf"],
-                    "last_ack": state["last_ack"],
+                    "last_ack": (
+                        dict(state["last_ack"])
+                        if state["last_ack"] is not None else None),
                     "batch": list(state["batch"]) if state["batch"] is not None else None,
                 }
                 for name, state in self.consumers.items()
             },
+            "cases": [
+                {
+                    "case": identifier,
+                    "start": entry["start"],
+                    "end": entry["end"],
+                    "values": list(entry["values"]),
+                }
+                for identifier, entry in self.cases.items()
+            ],
+            "max_case": self.max_case,
+            "excluded": sorted(self.excluded),
             "next_move": self.next_move,
             "stage": stage_record,
             "last_commit": commit_record,
@@ -621,11 +651,34 @@ class PersistentEngine:
         for name in DELIVERY_CONSUMERS:
             state = record["consumers"][name]
             batch = state["batch"]
+            last = state["last_ack"]
+            if type(last) is int:
+                # Receipts written before reviews existed carry no exclusion
+                # data; every sample they confirmed counts as passed.
+                last = {"end": last, "start": 0, "exclude": []}
+            elif last is not None:
+                last = {
+                    "end": last["end"],
+                    "start": last.get("start", 0),
+                    "exclude": list(last.get("exclude", [])),
+                }
             self.consumers[name] = {
                 "conf": state["conf"],
-                "last_ack": state["last_ack"],
+                "last_ack": last,
                 "batch": (batch[0], batch[1]) if batch is not None else None,
             }
+        # Directories written before investigations existed have no cases,
+        # no case id watermark and no review decisions.
+        self.cases = {
+            entry["case"]: {
+                "start": entry["start"],
+                "end": entry["end"],
+                "values": list(entry["values"]),
+            }
+            for entry in record.get("cases", [])
+        }
+        self.max_case = record.get("max_case", 0)
+        self.excluded = set(record.get("excluded", []))
         # Directories written before disk swap existed simply have no moves.
         self.next_move = record.get("next_move", 1)
         self.stage = record.get("stage")
@@ -640,6 +693,7 @@ class PersistentEngine:
                     record["seq"], record["value"], record["layout_version"])
             self.pending[record["id"]] = record["value"]
             self.next_id = record["id"] + 1
+            self._prune_excluded()
         elif kind == "layout":
             self.histogram.edges = tuple(record["edges"])
             self.histogram.retired = list(record["retired"])
@@ -650,9 +704,26 @@ class PersistentEngine:
         elif kind == "ack":
             state = self.consumers[record["consumer"]]
             state["conf"] = record["end"]
-            state["last_ack"] = record["end"]
+            state["last_ack"] = {
+                "end": record["end"],
+                "start": record.get("start", 0),
+                "exclude": sorted(record.get("exclude", [])),
+            }
             state["batch"] = None
             self._reclaim()
+            if record.get("exclude"):
+                self.excluded.update(record["exclude"])
+                self._prune_excluded()
+        elif kind == "case_open":
+            self.cases[record["case"]] = {
+                "start": record["start"],
+                "end": record["end"],
+                "values": list(record["values"]),
+            }
+            self.max_case = max(self.max_case, record["case"])
+        elif kind == "case_close":
+            del self.cases[record["case"]]
+            self._prune_excluded()
         elif kind == "repair_id":
             self.histogram.next_repair = max(
                 self.histogram.next_repair, record["id"] + 1)
@@ -671,6 +742,25 @@ class PersistentEngine:
         while self.pending and next(iter(self.pending)) <= watermark:
             self.pending.pop(next(iter(self.pending)))
 
+    def _prune_excluded(self):
+        """Drop review decisions that no investigation can ever observe.
+
+        An exclusion matters only while its sample is still inside the
+        exact retention window (a future case may cover it) or pinned by
+        an open investigation.  Everything else is forgotten, keeping the
+        durable state bounded.
+        """
+        if not self.excluded:
+            return
+        base = self.next_id - len(self.histogram.recent)
+        pinned = set()
+        for entry in self.cases.values():
+            pinned.update(range(entry["start"], entry["end"] + 1))
+        self.excluded = {
+            identifier for identifier in self.excluded
+            if identifier >= base or identifier in pinned
+        }
+
     # -- request handling ---------------------------------------------
 
     def apply(self, request):
@@ -688,6 +778,12 @@ class PersistentEngine:
                 return self._claim(request)
             if operation == "ack":
                 return self._ack(request)
+            if operation == "case_open":
+                return self._case_open(request)
+            if operation == "case_read":
+                return self._case_read(request)
+            if operation == "case_close":
+                return self._case_close(request)
             if operation == "snapshot":
                 return self.histogram.snapshot()
             if operation == "replace":
@@ -759,21 +855,126 @@ class PersistentEngine:
             "end": end,
         }
 
+    @staticmethod
+    def _review_list(raw):
+        """Normalise an ``exclude`` list from an audit acknowledgement.
+
+        Absent means empty; a non-list, non-integer entries or duplicates
+        are an invalid review.
+        """
+        if raw is None:
+            return []
+        if not isinstance(raw, list) or any(type(item) is not int for item in raw):
+            raise ValueError("invalid_review")
+        if len(set(raw)) != len(raw):
+            raise ValueError("invalid_review")
+        return list(raw)
+
+    @staticmethod
+    def _review_range(exclude, start, end):
+        """Exclusions must name samples of the batch being confirmed."""
+        if any(identifier <= start or identifier > end for identifier in exclude):
+            raise ValueError("invalid_review")
+
     def _ack(self, request):
         consumer = request.get("consumer")
         end = request.get("end")
         if consumer not in self.consumers or type(end) is not int:
             raise ValueError("invalid_delivery")
+        exclude = self._review_list(request.get("exclude"))
+        if exclude and consumer != "audit":
+            # Only the auditor reviews samples for diagnosis.
+            raise ValueError("invalid_review")
         state = self.consumers[consumer]
-        if state["batch"] is not None and end == state["batch"][1]:
-            record = {"t": "ack", "consumer": consumer, "end": end}
+        batch = state["batch"]
+        if batch is not None and end == batch[1]:
+            self._review_range(exclude, batch[0], end)
+            record = {"t": "ack", "consumer": consumer, "start": batch[0], "end": end}
+            if exclude:
+                record["exclude"] = sorted(exclude)
             self._append(record)
             self._commit(record)
             return {"ack": end}
-        if state["last_ack"] is not None and end == state["last_ack"]:
-            # Re-sending an old acknowledgement never disturbs the batch.
-            return {"ack": end}
+        last = state["last_ack"]
+        if last is not None and end == last["end"]:
+            # Re-sending the most recent acknowledgement: the same
+            # exclusion set replays the original receipt, a changed set
+            # conflicts; neither disturbs any batch claimed afterwards.
+            self._review_range(exclude, last["start"], end)
+            if set(exclude) == set(last["exclude"]):
+                return {"ack": end}
+            raise ValueError("review_conflict")
         raise ValueError("bad_ack")
+
+    # -- diagnostic investigations --------------------------------------
+
+    def _case_open(self, request):
+        case = request.get("case")
+        start = request.get("start")
+        end = request.get("end")
+        if (type(case) is not int or not 1 <= case <= INT63_MAX
+                or type(start) is not int or start < 1
+                or type(end) is not int or end < start
+                or end - start >= MAX_CASE_SPAN):
+            raise ValueError("invalid_case")
+        existing = self.cases.get(case)
+        if existing is not None:
+            if existing["start"] == start and existing["end"] == end:
+                return {"case": case}
+            raise ValueError("case_conflict")
+        if case <= self.max_case:
+            raise ValueError("case_stale")
+        # The whole interval must still be inside the exact retention
+        # window; values pinned by other investigations do not count.
+        base = self.next_id - len(self.histogram.recent)
+        if start < base or end >= self.next_id:
+            raise ValueError("case_outside")
+        if len(self.cases) >= MAX_CASES:
+            raise ValueError("case_full")
+        values = list(self.histogram.recent)[start - base:end - base + 1]
+        record = {"t": "case_open", "case": case, "start": start, "end": end,
+                  "values": values}
+        self._append(record)
+        self._commit(record)
+        return {"case": case}
+
+    def _case_read(self, request):
+        case = request.get("case")
+        after = request.get("after")
+        limit = request.get("limit")
+        if (type(case) is not int or not 1 <= case <= INT63_MAX
+                or type(after) is not int
+                or type(limit) is not int or not 1 <= limit <= MAX_CASE_READ):
+            raise ValueError("invalid_case")
+        entry = self.cases.get(case)
+        if entry is None:
+            raise ValueError("case_stale")
+        if not entry["start"] - 1 <= after <= entry["end"]:
+            raise ValueError("invalid_case")
+        if self.consumers["audit"]["conf"] < entry["end"]:
+            raise ValueError("case_unreviewed")
+        stop = min(after + limit, entry["end"])
+        items = []
+        for identifier in range(after + 1, stop + 1):
+            if identifier in self.excluded:
+                items.append({"id": identifier, "excluded": True})
+            else:
+                items.append({
+                    "id": identifier,
+                    "value": entry["values"][identifier - entry["start"]],
+                })
+        return {"items": items, "end": stop if items else entry["end"]}
+
+    def _case_close(self, request):
+        case = request.get("case")
+        if type(case) is not int or not 1 <= case <= INT63_MAX:
+            raise ValueError("invalid_case")
+        if case not in self.cases:
+            raise ValueError("case_stale")
+        record = {"t": "case_close", "case": case}
+        self._append(record)
+        self._commit(record)
+        return {"closed": True}
 
     def _replace(self, request):
         edges, retired, version = self.histogram.plan_replace(

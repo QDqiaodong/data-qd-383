@@ -9,6 +9,7 @@ import unittest
 from histogram import (
     INT128_MAX,
     INT128_MIN,
+    INT63_MAX,
     MAX_PENDING,
     MAX_RETAIN,
     STATE_BUDGET,
@@ -433,6 +434,455 @@ class DurabilityTests(PersistentCase):
         # ...but all values are still counted exactly in the snapshot
         # (a value equal to an edge goes into the bucket on its right).
         self.assertEqual(call(reopened, "snapshot")["counts"], [2, 3])
+        reopened.close()
+
+
+class ReviewTests(PersistentCase):
+    """Audit ``exclude`` lists and their resend semantics."""
+
+    def engine(self, edges=(10, 20), retain=8):
+        return PersistentEngine(self.dir, list(edges), retain)
+
+    def fill(self, engine, count):
+        for value in range(count):
+            call(engine, "sample", value=value)
+
+    def test_exclude_records_review_and_stays_off_archive(self):
+        engine = self.engine()
+        self.fill(engine, 6)
+        call(engine, "claim", consumer="audit", limit=4)
+        self.assertEqual(
+            call(engine, "ack", consumer="audit", end=4, exclude=[2, 4]),
+            {"ack": 4})
+        self.assertEqual(engine.excluded, {2, 4})
+        # The archive consumer confirms the same samples without any review.
+        call(engine, "claim", consumer="archive", limit=4)
+        self.assertEqual(call(engine, "ack", consumer="archive", end=4),
+                         {"ack": 4})
+        self.assertEqual(
+            error_of(engine, "ack", consumer="archive", end=4, exclude=[2]),
+            "invalid_review")
+        engine.close()
+
+    def test_invalid_review_lists_never_advance_confirmation(self):
+        engine = self.engine()
+        self.fill(engine, 6)
+        call(engine, "claim", consumer="audit", limit=4)
+        for bad in ("x", [1.5], [True], ["2"], [2, 2], [0], [5], [1, 7]):
+            self.assertEqual(
+                error_of(engine, "ack", consumer="audit", end=4, exclude=bad),
+                "invalid_review", bad)
+        state = engine.consumers["audit"]
+        self.assertEqual(state["conf"], 0)
+        self.assertEqual(state["batch"], (0, 4))
+        self.assertEqual(engine.excluded, set())
+        # A legal acknowledgement still lands afterwards.
+        self.assertEqual(call(engine, "ack", consumer="audit", end=4),
+                         {"ack": 4})
+        engine.close()
+
+    def test_resend_same_set_replays_changed_set_conflicts(self):
+        engine = self.engine()
+        self.fill(engine, 8)
+        call(engine, "claim", consumer="audit", limit=4)
+        call(engine, "ack", consumer="audit", end=4, exclude=[2])
+        # Same set, any order: the original receipt comes back.
+        self.assertEqual(
+            call(engine, "ack", consumer="audit", end=4, exclude=[2]),
+            {"ack": 4})
+        self.assertEqual(
+            error_of(engine, "ack", consumer="audit", end=4, exclude=[3]),
+            "review_conflict")
+        self.assertEqual(
+            error_of(engine, "ack", consumer="audit", end=4),
+            "review_conflict")
+        # Out of the acknowledged batch's range even on a resend.
+        self.assertEqual(
+            error_of(engine, "ack", consumer="audit", end=4, exclude=[6]),
+            "invalid_review")
+        # The next batch is claimed and is not disturbed by the resends.
+        batch = call(engine, "claim", consumer="audit", limit=4)
+        self.assertEqual(batch["end"], 8)
+        self.assertEqual(
+            call(engine, "ack", consumer="audit", end=4, exclude=[2]),
+            {"ack": 4})
+        self.assertEqual(call(engine, "claim", consumer="audit", limit=4),
+                         batch)
+        # An acknowledgement with no matching batch or receipt stays bad.
+        self.assertEqual(error_of(engine, "ack", consumer="audit", end=6),
+                         "bad_ack")
+        self.assertEqual(error_of(engine, "ack", consumer="audit", end=2),
+                         "bad_ack")
+        engine.close()
+
+    def test_review_state_survives_reopen(self):
+        engine = self.engine()
+        self.fill(engine, 8)
+        call(engine, "claim", consumer="audit", limit=6)
+        call(engine, "ack", consumer="audit", end=6, exclude=[5, 6])
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(reopened.excluded, {5, 6})
+        self.assertEqual(
+            call(reopened, "ack", consumer="audit", end=6, exclude=[6, 5]),
+            {"ack": 6})
+        self.assertEqual(
+            error_of(reopened, "ack", consumer="audit", end=6, exclude=[5]),
+            "review_conflict")
+        reopened.close()
+
+    def test_exclusions_are_pruned_once_unobservable(self):
+        engine = self.engine(retain=4)
+        self.fill(engine, 8)  # window holds ids 5..8
+        call(engine, "claim", consumer="audit", limit=8)
+        call(engine, "ack", consumer="audit", end=8, exclude=[1, 2, 6, 7])
+        # Ids 1 and 2 left the exact window with no case covering them.
+        self.assertEqual(engine.excluded, {6, 7})
+        self.fill(engine, 4)  # window now holds ids 9..12
+        self.assertEqual(engine.excluded, set())
+        engine.close()
+
+
+class CaseTests(PersistentCase):
+    def engine(self, edges=(10, 20), retain=8):
+        return PersistentEngine(self.dir, list(edges), retain)
+
+    def fill(self, engine, count, start=0):
+        for value in range(start, start + count):
+            call(engine, "sample", value=value)
+
+    def review_all(self, engine, exclude=()):
+        while True:
+            batch = call(engine, "claim", consumer="audit", limit=64)
+            if not batch["items"]:
+                return
+            call(engine, "ack", consumer="audit", end=batch["end"],
+                 exclude=list(exclude))
+
+    def test_open_validation(self):
+        engine = self.engine()
+        self.fill(engine, 8)
+        for bad in (dict(case=0, start=5, end=8),
+                    dict(case=-3, start=5, end=8),
+                    dict(case=INT63_MAX + 1, start=5, end=8),
+                    dict(case="1", start=5, end=8),
+                    dict(case=True, start=5, end=8),
+                    dict(case=1, start=0, end=8),
+                    dict(case=1, start=-2, end=3),
+                    dict(case=1, start=8, end=5),
+                    dict(case=1, start=1, end=513),
+                    dict(case=1, start="5", end=8),
+                    dict(case=1, start=5, end="8"),
+                    dict(case=1, start=5, end=None)):
+            self.assertEqual(error_of(engine, "case_open", **bad),
+                             "invalid_case", bad)
+        # The boundary spans are accepted: 512 entries exactly.
+        self.assertEqual(error_of(engine, "case_open", case=1, start=1,
+                                  end=513 - 1), "case_outside")  # not in window
+        engine.close()
+
+    def test_open_window_rules_and_id_monotonicity(self):
+        engine = self.engine(retain=4)
+        self.fill(engine, 8)  # exact window holds ids 5..8
+        # Intervals reaching outside the exact window are refused.
+        self.assertEqual(error_of(engine, "case_open", case=1, start=4, end=8),
+                         "case_outside")
+        self.assertEqual(error_of(engine, "case_open", case=1, start=5, end=9),
+                         "case_outside")
+        self.assertEqual(error_of(engine, "case_open", case=1, start=9, end=9),
+                         "case_outside")
+        self.assertEqual(call(engine, "case_open", case=10, start=5, end=8),
+                         {"case": 10})
+        # Resend with the same interval replays the receipt; changing the
+        # interval conflicts; older ids are stale.
+        self.assertEqual(call(engine, "case_open", case=10, start=5, end=8),
+                         {"case": 10})
+        self.assertEqual(error_of(engine, "case_open", case=10, start=6, end=8),
+                         "case_conflict")
+        self.assertEqual(error_of(engine, "case_open", case=9, start=5, end=8),
+                         "case_stale")
+        self.assertEqual(error_of(engine, "case_open", case=1, start=5, end=8),
+                         "case_stale")
+        # New ids must exceed the largest id ever opened, even after closing.
+        self.assertEqual(call(engine, "case_close", case=10), {"closed": True})
+        self.assertEqual(error_of(engine, "case_open", case=10, start=5, end=8),
+                         "case_stale")
+        self.assertEqual(call(engine, "case_open", case=11, start=5, end=8),
+                         {"case": 11})
+        engine.close()
+
+    def test_two_open_cases_at_most(self):
+        engine = self.engine()
+        self.fill(engine, 8)
+        self.assertEqual(call(engine, "case_open", case=1, start=1, end=4),
+                         {"case": 1})
+        self.assertEqual(call(engine, "case_open", case=2, start=5, end=8),
+                         {"case": 2})
+        # A third new case over a valid interval meets the capacity limit.
+        self.assertEqual(error_of(engine, "case_open", case=3, start=2, end=5),
+                         "case_full")
+        # An expired interval is reported as such even when full.
+        self.fill(engine, 8)  # window now holds ids 9..16
+        self.assertEqual(error_of(engine, "case_open", case=3, start=2, end=5),
+                         "case_outside")
+        # Closing releases a slot.
+        self.assertEqual(call(engine, "case_close", case=1), {"closed": True})
+        self.assertEqual(call(engine, "case_open", case=3, start=9, end=12),
+                         {"case": 3})
+        engine.close()
+
+    def test_read_requires_full_review_then_pages(self):
+        engine = self.engine()
+        values = [3, 1, 4, 1, 5, 9, 2, 6]
+        for value in values:
+            call(engine, "sample", value=value)
+        call(engine, "claim", consumer="audit", limit=4)
+        call(engine, "ack", consumer="audit", end=4, exclude=[2])
+        self.assertEqual(call(engine, "case_open", case=5, start=1, end=8),
+                         {"case": 5})
+        # Samples 5..8 are not confirmed yet: every read is refused.
+        for after in (0, 4, 8):
+            self.assertEqual(
+                error_of(engine, "case_read", case=5, after=after, limit=1),
+                "case_unreviewed")
+        call(engine, "claim", consumer="audit", limit=4)
+        call(engine, "ack", consumer="audit", end=8, exclude=[7])
+        # Pages walk the interval in id order; exclusions hide the value.
+        self.assertEqual(
+            call(engine, "case_read", case=5, after=0, limit=3),
+            {"items": [{"id": 1, "value": 3}, {"id": 2, "excluded": True},
+                       {"id": 3, "value": 4}], "end": 3})
+        self.assertEqual(
+            call(engine, "case_read", case=5, after=3, limit=64),
+            {"items": [{"id": 4, "value": 1}, {"id": 5, "value": 5},
+                       {"id": 6, "value": 9}, {"id": 7, "excluded": True},
+                       {"id": 8, "value": 6}], "end": 8})
+        # The final page is empty and reports the interval end.
+        self.assertEqual(call(engine, "case_read", case=5, after=8, limit=64),
+                         {"items": [], "end": 8})
+        engine.close()
+
+    def test_read_and_close_parameter_errors(self):
+        engine = self.engine()
+        self.fill(engine, 4)
+        call(engine, "case_open", case=2, start=1, end=4)
+        for bad in (dict(case=0, after=0, limit=1),
+                    dict(case="2", after=0, limit=1),
+                    dict(case=2, after=0, limit=0),
+                    dict(case=2, after=0, limit=65),
+                    dict(case=2, after=0, limit="1"),
+                    dict(case=2, after="0", limit=1),
+                    dict(case=2, after=-1, limit=1),
+                    dict(case=2, after=5, limit=1)):
+            self.assertEqual(error_of(engine, "case_read", **bad),
+                             "invalid_case", bad)
+        self.assertEqual(error_of(engine, "case_read", case=99, after=0,
+                                  limit=1), "case_stale")
+        self.assertEqual(error_of(engine, "case_close", case=99), "case_stale")
+        self.assertEqual(error_of(engine, "case_close", case="2"),
+                         "invalid_case")
+        self.assertEqual(call(engine, "case_close", case=2), {"closed": True})
+        self.assertEqual(error_of(engine, "case_close", case=2), "case_stale")
+        self.assertEqual(error_of(engine, "case_read", case=2, after=0,
+                                  limit=1), "case_stale")
+        engine.close()
+
+    def test_case_pins_values_while_window_and_reclaim_move_on(self):
+        engine = self.engine(retain=4)
+        values = [5, 15, 25, 35, 45, 55]
+        for value in values:
+            call(engine, "sample", value=value)
+        call(engine, "case_open", case=1, start=3, end=6)
+        self.review_all(engine)
+        # Both consumers confirm everything; the exact window scrolls past
+        # the interval and the delivery backlog is fully reclaimed.
+        while True:
+            batch = call(engine, "claim", consumer="archive", limit=64)
+            if not batch["items"]:
+                break
+            call(engine, "ack", consumer="archive", end=batch["end"])
+        self.fill(engine, 10, start=100)
+        self.review_all(engine)
+        self.assertNotIn(3, engine.pending)
+        # The investigation still returns the original values.
+        self.assertEqual(
+            call(engine, "case_read", case=1, after=2, limit=64),
+            {"items": [{"id": 3, "value": 25}, {"id": 4, "value": 35},
+                       {"id": 5, "value": 45}, {"id": 6, "value": 55}],
+             "end": 6})
+        # The interval can no longer be re-opened under a fresh id.
+        self.assertEqual(error_of(engine, "case_open", case=2, start=3, end=6),
+                         "case_outside")
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(
+            call(reopened, "case_read", case=1, after=2, limit=64),
+            {"items": [{"id": 3, "value": 25}, {"id": 4, "value": 35},
+                       {"id": 5, "value": 45}, {"id": 6, "value": 55}],
+             "end": 6})
+        reopened.close()
+
+    def test_open_cases_and_decisions_survive_reopen(self):
+        engine = self.engine()
+        for value in (5, 15, 25, 35):
+            call(engine, "sample", value=value)
+        call(engine, "claim", consumer="audit", limit=4)
+        call(engine, "ack", consumer="audit", end=4, exclude=[2])
+        call(engine, "case_open", case=9, start=1, end=4)
+        call(engine, "case_open", case=20, start=2, end=3)
+        engine.close()
+
+        reopened = self.reopen()
+        self.assertEqual(
+            call(reopened, "case_read", case=9, after=0, limit=64),
+            {"items": [{"id": 1, "value": 5}, {"id": 2, "excluded": True},
+                       {"id": 3, "value": 25}, {"id": 4, "value": 35}],
+             "end": 4})
+        self.assertEqual(
+            call(reopened, "case_read", case=20, after=1, limit=64),
+            {"items": [{"id": 2, "excluded": True}, {"id": 3, "value": 25}],
+             "end": 3})
+        # The id watermark survived: old ids stay stale, resends replay.
+        self.assertEqual(
+            error_of(reopened, "case_open", case=19, start=1, end=2),
+            "case_stale")
+        self.assertEqual(
+            call(reopened, "case_open", case=20, start=2, end=3),
+            {"case": 20})
+        # Closing one survives yet another reopen.
+        call(reopened, "case_close", case=9)
+        reopened.close()
+        again = self.reopen()
+        self.assertEqual(error_of(again, "case_read", case=9, after=0,
+                                  limit=1), "case_stale")
+        self.assertEqual(
+            call(again, "case_read", case=20, after=1, limit=64),
+            {"items": [{"id": 2, "excluded": True}, {"id": 3, "value": 25}],
+             "end": 3})
+        again.close()
+
+    def test_same_value_different_ids_follow_their_own_review(self):
+        engine = self.engine()
+        for value in (7, 7):
+            call(engine, "sample", value=value)
+        call(engine, "claim", consumer="audit", limit=2)
+        call(engine, "ack", consumer="audit", end=2, exclude=[1])
+        call(engine, "case_open", case=1, start=1, end=2)
+        self.assertEqual(
+            call(engine, "case_read", case=1, after=0, limit=64),
+            {"items": [{"id": 1, "excluded": True}, {"id": 2, "value": 7}],
+             "end": 2})
+        # The archive and the histogram still carry the original facts.
+        claimed = call(engine, "claim", consumer="archive", limit=64)
+        self.assertEqual(claimed["items"], [{"id": 1, "value": 7},
+                                            {"id": 2, "value": 7}])
+        self.assertEqual(call(engine, "snapshot")["counts"], [2, 0, 0])
+        engine.close()
+
+    def test_cases_do_not_eat_delivery_capacity(self):
+        engine = self.engine(retain=4)
+        self.fill(engine, 4)
+        call(engine, "case_open", case=1, start=1, end=4)
+        call(engine, "case_open", case=2, start=1, end=4)
+        self.review_all(engine)
+        while True:
+            batch = call(engine, "claim", consumer="archive", limit=64)
+            if not batch["items"]:
+                break
+            call(engine, "ack", consumer="archive", end=batch["end"])
+        self.assertEqual(engine.pending, {})
+        # The full 128-slot window is still available for first-time samples.
+        for index in range(MAX_PENDING):
+            self.assertNotIn("error", call(engine, "sample", value=index))
+        self.assertEqual(error_of(engine, "sample", value=0), "delivery_full")
+        engine.close()
+
+    def test_cases_exclusions_and_backlog_stay_inside_budget(self):
+        # Largest retain window, two 512-sample cases, exclusions across the
+        # window plus both cases, and a full 128-sample backlog: the maximal
+        # investigation-era snapshot.
+        engine = self.engine(edges=[0], retain=MAX_RETAIN)
+        for index in range(MAX_RETAIN):
+            value = INT128_MAX if index % 2 else INT128_MIN
+            self.assertNotIn("error", call(engine, "sample", value=value))
+            if (index + 1) % 64 == 0:
+                # Both consumers confirm each 64-sample chunk; the auditor
+                # excludes every sample it confirms.
+                batch = call(engine, "claim", consumer="audit", limit=64)
+                exclude = [item["id"] for item in batch["items"]]
+                call(engine, "ack", consumer="audit", end=batch["end"],
+                     exclude=exclude)
+                batch = call(engine, "claim", consumer="archive", limit=64)
+                call(engine, "ack", consumer="archive", end=batch["end"])
+        self.assertEqual(engine.pending, {})
+        self.assertEqual(
+            call(engine, "case_open", case=1, start=1, end=512), {"case": 1})
+        self.assertEqual(
+            call(engine, "case_open", case=2, start=513, end=1024),
+            {"case": 2})
+        for index in range(MAX_PENDING):
+            call(engine, "sample", value=INT128_MIN + index)
+        self.assertEqual(error_of(engine, "sample", value=0), "delivery_full")
+        # Audit reviews the backlog too (archive stays behind), so the
+        # exclusion set covers the window and both cases at once.
+        for _ in range(2):
+            batch = call(engine, "claim", consumer="audit", limit=64)
+            exclude = [item["id"] for item in batch["items"]]
+            call(engine, "ack", consumer="audit", end=batch["end"],
+                 exclude=exclude)
+        self.assertEqual(len(engine.pending), MAX_PENDING)
+        self.assertEqual(len(engine.excluded), MAX_RETAIN + MAX_PENDING)
+        engine._compact()
+        self.assert_budget(engine)
+        self.assertFalse(os.path.exists(engine.tmp_path))
+        engine.close()
+
+        reopened = self.reopen()
+        self.assert_budget(reopened)
+        page = call(reopened, "case_read", case=2, after=513, limit=2)
+        self.assertEqual(page, {"items": [{"id": 514, "excluded": True},
+                                          {"id": 515, "excluded": True}],
+                                "end": 515})
+        reopened.close()
+
+    def test_legacy_snapshot_without_case_fields_still_loads(self):
+        engine = self.engine()
+        for value in (5, 15):
+            call(engine, "sample", value=value)
+        call(engine, "claim", consumer="audit", limit=2)
+        call(engine, "ack", consumer="audit", end=2)
+        engine._compact()  # a single self-contained snapshot line
+        engine.close()
+        # Rewrite the WAL's snapshot to the pre-investigation shape.
+        wal = os.path.join(self.dir, "wal.log")
+        with open(wal) as stream:
+            record = json.loads(stream.readline())
+        del record["cases"]
+        del record["max_case"]
+        del record["excluded"]
+        record["consumers"]["audit"]["last_ack"] = 2
+        with open(wal, "w") as stream:
+            stream.write(json.dumps(record) + "\n")
+
+        reopened = self.reopen()
+        self.assertEqual(reopened.cases, {})
+        self.assertEqual(reopened.max_case, 0)
+        self.assertEqual(reopened.excluded, set())
+        # The old receipt replays as an all-passed acknowledgement.
+        self.assertEqual(call(reopened, "ack", consumer="audit", end=2),
+                         {"ack": 2})
+        self.assertEqual(
+            error_of(reopened, "ack", consumer="audit", end=2, exclude=[1]),
+            "review_conflict")
+        # Samples confirmed before the upgrade count as passed.
+        self.assertEqual(call(reopened, "case_open", case=1, start=1, end=2),
+                         {"case": 1})
+        self.assertEqual(
+            call(reopened, "case_read", case=1, after=0, limit=64),
+            {"items": [{"id": 1, "value": 5}, {"id": 2, "value": 15}],
+             "end": 2})
         reopened.close()
 
 
